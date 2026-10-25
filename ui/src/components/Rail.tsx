@@ -29,6 +29,17 @@ const VITAL: Record<SessionState, { color: string | null; beating: boolean; labe
 	stopped: { color: null, beating: false, label: "" },
 };
 
+/**
+ * A card waiting on the person, on the tape or in any of the teammate's
+ * threads, outranks what the session is doing: a turn held on a permission
+ * is not working, it is stuck until someone answers.
+ */
+const WAITING = { color: "var(--warn)", beating: false, label: "Waiting on you" };
+
+function vitalOf(entry: RosterEntry, state: SessionState): (typeof VITAL)[SessionState] {
+	return entry.waiting ? WAITING : VITAL[state];
+}
+
 export function Rail({
 	entries,
 	elsewhere = {},
@@ -290,8 +301,8 @@ function Row({
 	onTip?: (row: HTMLElement | null, name?: string, line?: string) => void;
 }) {
 	const state = shownState(entry.session);
-	const vital = VITAL[state];
-	const working = state === "thinking" && entry.activity !== undefined;
+	const vital = vitalOf(entry, state);
+	const working = !entry.waiting && state === "thinking" && entry.activity !== undefined;
 	const busy = entry.session.state === "starting" || entry.drawing;
 	const line = lineOf(entry);
 	const named = desk === undefined ? entry.persona.name : `${entry.persona.name} · ${desk}`;
@@ -365,6 +376,7 @@ function Row({
 						/>
 					)}
 				</span>
+				{entry.persona.title !== undefined && <span className="block h-4 truncate text-xs leading-4 font-medium text-ink-2">{entry.persona.title}</span>}
 				<span
 					className={`block h-4 truncate text-sm ${unread ? "text-ink-2" : "text-ink-3"} ${working ? "font-mono text-xs leading-4" : ""}`}
 				>
@@ -379,8 +391,9 @@ function Row({
 /** What a row says under the name: the tool running, the last line, or the goal. */
 function lineOf(entry: RosterEntry): string {
 	const state = shownState(entry.session);
-	const vital = VITAL[state];
+	const vital = vitalOf(entry, state);
 	const { preview, activity } = entry;
+	if (entry.waiting) return vital.label;
 	if (state === "thinking" && activity !== undefined) return activity;
 	return preview
 		? `${preview.from === "me" ? "You: " : ""}${oneLine(preview.text)}`
@@ -437,7 +450,7 @@ function PinTile({
 	onTip(row: HTMLElement | null, name?: string, line?: string): void;
 }) {
 	const { persona } = entry;
-	const vital = VITAL[entry.session.state];
+	const vital = vitalOf(entry, entry.session.state);
 	const busy = entry.session.state === "starting" || entry.drawing;
 	const line = lineOf(entry);
 	const named = desk === undefined ? persona.name : `${persona.name} · ${desk}`;

@@ -67,6 +67,8 @@ fn build_persona(log: &Log, id: String, draft: PersonaDraft) -> Result<Value, St
         name: given(Some(draft.name)).unwrap_or_else(|| "Untitled".to_string()),
         goal: given(draft.goal).unwrap_or_default(),
         avatar: None,
+        look: None,
+        title: None,
         team: given(draft.team),
         backend_id,
         cwd,

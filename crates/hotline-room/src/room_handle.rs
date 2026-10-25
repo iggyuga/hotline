@@ -61,6 +61,44 @@ pub trait RoomHandle: Send + Sync + 'static {
         Err("This room cannot make images.".into())
     }
 
+    async fn set_person_avatar(&self, _persona_id: &str, _data: &str) -> Result<(), String> {
+        Err("This room keeps no pictures.".into())
+    }
+
+    async fn set_look(
+        &self,
+        _persona_id: &str,
+        _style: hotline_contract::LookStyle,
+    ) -> Result<(), String> {
+        Err("This room keeps no looks.".into())
+    }
+
+    async fn set_clip(
+        &self,
+        _persona_id: &str,
+        _mood: hotline_contract::Mood,
+        _mime_type: &str,
+        _data: &str,
+    ) -> Result<(), String> {
+        Err("This room keeps no looks.".into())
+    }
+
+    async fn clear_clip(
+        &self,
+        _persona_id: &str,
+        _mood: hotline_contract::Mood,
+    ) -> Result<(), String> {
+        Err("This room keeps no looks.".into())
+    }
+
+    async fn set_drawing(&self, _persona_id: &str, _svg: &str) -> Result<(), String> {
+        Err("This room keeps no looks.".into())
+    }
+
+    async fn clear_drawing(&self, _persona_id: &str) -> Result<(), String> {
+        Err("This room keeps no looks.".into())
+    }
+
     /// This desk's teammates as a linked desk is shown them: the rows
     /// `list_teammates` gives a local colleague, and nothing more.
     fn federation_roster_entries(&self) -> Vec<hotline_contract::LinkedTeammate> {

@@ -35,6 +35,66 @@ pub enum AvatarBy {
     Person,
 }
 
+/// How a teammate's face is drawn, in a window that draws faces at all.
+/// `Photo` is the picture in `avatar`; `Video` is a clip per mood the person
+/// gave it, which needs at least the idle clip and otherwise falls back to the
+/// picture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "contract.ts")]
+pub enum LookStyle {
+    Initial,
+    Photo,
+    /// An SVG the person uploaded, drawn to the rig in `docs/faces.md` so the
+    /// window can move its parts per mood.
+    Drawn,
+    Video,
+}
+
+/// What an animated face shows. The window works the mood out from the
+/// session and the person's attention; the desk only keeps a clip per mood.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, TS)]
+#[serde(rename_all = "kebab-case")]
+#[ts(export, export_to = "contract.ts")]
+pub enum Mood {
+    Idle,
+    Sleep,
+    Attentive,
+    Think,
+    Work,
+    Done,
+    Grumpy,
+    CrossedArms,
+    Needy,
+}
+
+/// One mood's video, kept under `avatars/<teammate>/<hash>.<ext>` beside the
+/// picture and, like it, never rewritten.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts")]
+pub struct Clip {
+    pub hash: String,
+    /// `video/mp4` or `video/webm`, or `image/svg+xml` for a drawing.
+    pub mime_type: String,
+}
+
+/// How a teammate looks, beyond its picture. Only the person sets it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts", optional_fields)]
+pub struct Look {
+    pub style: LookStyle,
+    /// The video face's clip per mood; a mood without one falls back.
+    #[serde(default)]
+    pub clips: std::collections::BTreeMap<Mood, Clip>,
+    /// The drawn face's SVG, kept like a clip under its hash.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub drawing: Option<Clip>,
+    /// When the look last changed, as an ISO timestamp.
+    pub updated_at: String,
+}
+
 // ---------------------------------------------------------------------------
 // Teammates
 // ---------------------------------------------------------------------------
@@ -61,6 +121,14 @@ pub struct Persona {
     /// which is read past and dropped the next time the record is written.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub avatar: Option<Avatar>,
+    /// How the teammate's face is drawn. Absent is its picture when it has
+    /// one, else its initial: what every teammate looked like before looks.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub look: Option<Look>,
+    /// What the teammate does on the team, as the person words it: "Lead
+    /// Engineer", "Scout". Shown under its name; absent is no title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// The team this teammate sits on — a label, not an entity. Teams are not
     /// agents and never speak: addressing one round-robins to the next
     /// available member, who routes it onward. Distinct labels ARE the teams;

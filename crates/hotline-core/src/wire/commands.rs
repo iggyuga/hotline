@@ -563,6 +563,54 @@ pub(crate) async fn run(
                     .map(|chunk| json!(chunk)),
             }
         }
+        Command::AvatarSet { persona_id, data } => {
+            living(log, &persona_id)?;
+            room.set_person_avatar(&persona_id, &data)
+                .await
+                .map(|()| Value::Null)
+        }
+        Command::LookSet { persona_id, style } => {
+            living(log, &persona_id)?;
+            room.set_look(&persona_id, style)
+                .await
+                .map(|()| Value::Null)
+        }
+        Command::LookClipSet {
+            persona_id,
+            mood,
+            mime_type,
+            data,
+        } => {
+            living(log, &persona_id)?;
+            room.set_clip(&persona_id, mood, &mime_type, &data)
+                .await
+                .map(|()| Value::Null)
+        }
+        Command::LookClipClear { persona_id, mood } => {
+            living(log, &persona_id)?;
+            room.clear_clip(&persona_id, mood)
+                .await
+                .map(|()| Value::Null)
+        }
+        Command::LookDrawingSet { persona_id, svg } => {
+            living(log, &persona_id)?;
+            room.set_drawing(&persona_id, &svg)
+                .await
+                .map(|()| Value::Null)
+        }
+        Command::LookDrawingClear { persona_id } => {
+            living(log, &persona_id)?;
+            room.clear_drawing(&persona_id).await.map(|()| Value::Null)
+        }
+        Command::LookClipRead {
+            persona_id,
+            hash,
+            offset,
+        } => {
+            living(log, &persona_id)?;
+            crate::session::look::read(log.root(), &persona_id, &hash, offset)
+                .map(|chunk| json!(chunk))
+        }
         Command::AvatarGenerate { persona_id } => {
             living(log, &persona_id)?;
             room.generate_avatar(&persona_id)

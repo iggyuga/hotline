@@ -124,6 +124,8 @@ impl Seat {
                     | Command::FileRead { .. }
                     // A picture is no more private than the name beside it.
                     | Command::AvatarRead { .. }
+                    // A mood's clip or drawing moves that same picture.
+                    | Command::LookClipRead { .. }
                     // Older lines of a tape the phone already reads.
                     | Command::TapePage { .. }
                     | Command::TeammatesExchangeStop { .. }

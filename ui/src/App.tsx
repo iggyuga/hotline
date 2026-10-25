@@ -30,6 +30,7 @@ import { activeDeskId, useActiveDesk, useDesks, wireFor } from "./desks";
 import { cachedRoster, keepRoster, syncWatches, useBackgroundRosters, useBackgroundUnread } from "./deskWatch";
 import { AddDesk } from "./components/AddDesk";
 import { ServerFiles } from "./components/ServerFiles";
+import { noteRoster } from "./faces/mood";
 import { useSaved } from "./useSaved";
 import { openOnDesk, useNavigation } from "./useNavigation";
 import { useSeen } from "./useSeen";
@@ -207,6 +208,7 @@ export function App() {
 
 	useEffect(() => {
 		noticeRoster(roster, { id: activeDeskId() ?? "" });
+		noteRoster(roster);
 	}, [roster]);
 
 	// The dock's badge is the rail's unread count: the rows in bold, counted,

@@ -49,6 +49,7 @@ pub(crate) use hotline_room::tool_ledger as ledger;
 mod calls;
 mod lifecycle;
 mod links;
+pub(crate) mod look;
 mod narration;
 mod pacing;
 mod peers;

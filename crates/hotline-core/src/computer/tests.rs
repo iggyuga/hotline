@@ -64,6 +64,8 @@ fn persona(id: &str, cwd: &str) -> Persona {
         name: "Ada".to_string(),
         goal: String::new(),
         avatar: None,
+        look: None,
+        title: None,
         team: None,
         backend_id: "hotline".to_string(),
         cwd: cwd.to_string(),

@@ -17,6 +17,7 @@ import { RemoteSection } from "./RemoteSection";
 import { onServer } from "../serverFiles";
 import { DesksSection } from "./DesksSection";
 import { useActiveDesk, useDesks } from "../desks";
+import { AvatarsSection } from "./settings/Avatars";
 import { ComputerSection } from "./settings/Computer";
 import { CookieSitesPage } from "./settings/CookieOfferSettings";
 import { GeneralSection } from "./settings/General";
@@ -28,6 +29,7 @@ export { McpOAuthControls } from "./settings/Tools";
 
 export type SettingsSection =
 	| "general"
+	| "avatars"
 	| "desks"
 	| "providers"
 	| "tools"
@@ -42,6 +44,7 @@ export type SettingsSection =
 
 const SECTIONS: { id: SettingsSection; title: string }[] = [
 	{ id: "general", title: "General" },
+	{ id: "avatars", title: "Avatars" },
 	{ id: "desks", title: "Desks" },
 	{ id: "providers", title: "Providers" },
 	{ id: "tools", title: "Tools" },
@@ -217,6 +220,7 @@ export function Settings({
 			</Band>
 			<Scroll>
 				<div className="pane-column flex flex-col gap-6">
+					{section === "avatars" && <AvatarsSection />}
 					{section === "general" && (
 						<GeneralSection
 							personName={settings.personName}

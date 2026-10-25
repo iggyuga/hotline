@@ -10,6 +10,8 @@ import { carry } from "../serverFiles";
 import { nextText } from "../room";
 import { dmOf, sameThread, useThread } from "../tape";
 import { usePeople } from "../avatars";
+import { moves, useFace } from "../faces/face";
+import { useFacePrefs } from "../faces/prefs";
 import { Avatar } from "../ui/Avatar";
 import { Band } from "../ui/Band";
 import { MenuButton, type MenuEntry } from "../ui/Menu";
@@ -111,6 +113,8 @@ export function Conversation({
 	dock?: ReactNode;
 }) {
 	const { persona, session } = entry;
+	const faces = useFacePrefs();
+	const face = useFace(persona.id);
 	/* A turn open only for its subagents reads as done; see `shownState`. */
 	const state = shownState(session);
 	const people = usePeople(roster);
@@ -256,6 +260,12 @@ export function Conversation({
 					<WarningIcon className="shrink-0 text-danger" />
 					<span className="min-w-0 flex-1 selectable">{notice}</span>
 				</p>
+			)}
+
+			{faces.stage && moves(face) && (
+				<div className="face-stage" aria-hidden="true">
+					<Avatar id={persona.id} name={persona.name} size={120} />
+				</div>
 			)}
 
 			<div className="relative flex min-h-0 flex-1 flex-col">

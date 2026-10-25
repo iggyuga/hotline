@@ -48,6 +48,8 @@ pub(super) fn persona(cwd: &str, checkpoints: Vec<SessionCheckpoint>) -> Persona
         name: "Ada".to_string(),
         goal: "Keep the harbour running.".to_string(),
         avatar: None,
+        look: None,
+        title: None,
         team: None,
         backend_id: "cursor".to_string(),
         cwd: cwd.to_string(),

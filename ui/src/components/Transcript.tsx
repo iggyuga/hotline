@@ -7,6 +7,9 @@ import { dmOf, type Streaming } from "../tape";
 import { handedIn, handoffsUnderway, linkFailed, linkLine, namesSaid, threadOfLink } from "../links";
 import { activityOf } from "../activity";
 import { Glyph } from "../ui/Glyph";
+import { moves, useFace } from "../faces/face";
+import { FaceMark } from "../faces/FaceMark";
+import { useFacePrefs } from "../faces/prefs";
 import type { Person } from "../avatars";
 import { Avatar } from "../ui/Avatar";
 import { Scroll } from "../ui/Scroll";
@@ -326,6 +329,8 @@ export function Transcript({
 	// Hooks before the empty-state return, so their order never changes.
 	const arrived = useMemo(() => withStreaming(written, streaming), [written, streaming]);
 	const hidden = useCadence(personaId, arrived);
+	const faces = useFacePrefs();
+	const face = useFace(personaId);
 	const queued = hidden.size > 0;
 	const currentActivity = useMemo(() => live || queued ? activityOf(events, streaming, queued) : null, [live, queued, events, streaming]);
 	const { activity, sleeping } = useSleep(personaId, useLanding(personaId, useSteady(currentActivity)));
@@ -467,7 +472,7 @@ export function Transcript({
 						title={(onOpenWork !== undefined ? workOpen === null : workShown) ? "Hide the work" : "Show the work"}
 						onClick={() => (onOpenWork !== undefined ? onOpenWork(null) : setWorkShown((was) => !was))}
 					>
-						<Glyph phase={activity.phase} />
+						{faces.mark && moves(face) ? <FaceMark personaId={personaId} phase={activity.phase} /> : <Glyph phase={activity.phase} />}
 						{activity.word !== "" && <span className="ambient-word">{activity.word}</span>}
 					</button>
 				</div>

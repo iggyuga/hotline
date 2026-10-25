@@ -15,6 +15,7 @@ import { wire } from "../wire";
 import type { RosterEntry } from "../wire";
 import { Schedules } from "./Schedules";
 import type { ThreadRef } from "./Transcript";
+import { FaceSection } from "../faces/FaceSection";
 import { ComputerRows } from "./teammate/ComputerRows";
 import { McpRows, SkillRows } from "./teammate/GrantRows";
 import { BACKGROUND_ABOUT, FoldRow, InfoKey, MACHINE_ABOUT, NESTED, RowText, SwitchRow } from "./teammate/rows";
@@ -64,6 +65,7 @@ export function Teammate({
 	const servers = useRoomSettings().mcpServers;
 	const [name, setName] = useState(persona.name);
 	const [goal, setGoal] = useState(persona.goal);
+	const [title, setTitle] = useState(persona.title ?? "");
 	const [pathShown, setPathShown] = useState(false);
 	const [busy, setBusy] = useState(false);
 	const [refusal, setRefusal] = useState<string | null>(null);
@@ -76,24 +78,24 @@ export function Teammate({
 	useEffect(() => {
 		setName(persona.name);
 		setGoal(persona.goal);
-	}, [persona.name, persona.goal]);
+		setTitle(persona.title ?? "");
+	}, [persona.name, persona.goal, persona.title]);
 
 	// biome-ignore lint/correctness/useExhaustiveDependencies: a new teammate is what hides the path again.
 	useEffect(() => {
 		setPathShown(false);
 	}, [persona.id]);
 
-	// The goal is as tall as its text, never a well with room to spare, up to
-	// the card's four lines; past them it fades out.
-	const [goalClipped, setGoalClipped] = useState(false);
-	// biome-ignore lint/correctness/useExhaustiveDependencies: the goal's text is what changes its height.
+	// The goal opens as tall as its text, up to the card's four lines, and
+	// from there it is the person's to drag taller; typing never undoes that.
+	// biome-ignore lint/correctness/useExhaustiveDependencies: only a new teammate resizes it.
 	useEffect(() => {
 		const field = goalField.current;
 		if (!field) return;
 		field.style.height = "0";
-		field.style.height = `${field.scrollHeight}px`;
-		setGoalClipped(field.scrollHeight > field.clientHeight + 1);
-	}, [goal]);
+		const line = Number.parseFloat(field.ownerDocument.defaultView?.getComputedStyle(field).lineHeight ?? "") || 20;
+		field.style.height = `${Math.min(field.scrollHeight, line * 4 + 4)}px`;
+	}, [persona.id]);
 
 	const backends = useRoomRead("backends.list", "", !hotline && !session.agentName);
 	const harnessName = session.agentName || backends?.find((one) => one.id === persona.backendId)?.name || null;
@@ -119,6 +121,15 @@ export function Teammate({
 
 	const removePicture = async () => {
 		if (await confirmRemovePicture(persona.name)) save({ avatar: null } as unknown as Partial<Persona>);
+	};
+
+	const saveTitle = () => {
+		const trimmed = title.trim();
+		if (trimmed === (persona.title ?? "")) {
+			setTitle(trimmed);
+			return;
+		}
+		save({ title: trimmed === "" ? null : trimmed } as unknown as Partial<Persona>);
 	};
 
 	const saveGoal = () => {
@@ -217,11 +228,26 @@ export function Teammate({
 										}
 									}}
 								/>
+								<input
+									aria-label="Job title"
+									className="profile-title"
+									value={title}
+									placeholder="Job title"
+									autoComplete="off"
+									onChange={(event) => setTitle(event.target.value)}
+									onBlur={saveTitle}
+									onKeyDown={(event) => {
+										if (event.key === "Enter") event.currentTarget.blur();
+										if (event.key === "Escape") {
+											setTitle(persona.title ?? "");
+											event.currentTarget.blur();
+										}
+									}}
+								/>
 								<textarea
 									ref={goalField}
 									aria-label="Goal"
 									className="profile-goal"
-									data-clipped={goalClipped || undefined}
 									rows={1}
 									placeholder="What this teammate is for"
 									value={goal}
@@ -244,6 +270,8 @@ export function Teammate({
 							</button>
 						</div>
 					</div>
+
+					<FaceSection persona={persona} disabled={busy} />
 
 					<section>
 						<h3 className="label">Folders</h3>

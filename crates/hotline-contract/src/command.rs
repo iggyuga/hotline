@@ -263,6 +263,45 @@ pub enum Command {
     /// person chose the current picture.
     #[serde(rename = "avatar.generate")]
     AvatarGenerate { persona_id: String },
+    /// The person's own picture for a teammate: `data` is the image, base64,
+    /// in any format the desk decodes. It is squared like a teammate's own
+    /// and marked the person's, so the teammate leaves it alone.
+    #[serde(rename = "avatar.set")]
+    AvatarSet { persona_id: String, data: String },
+    /// How a teammate's face is drawn.
+    #[serde(rename = "look.set")]
+    LookSet {
+        persona_id: String,
+        style: LookStyle,
+    },
+    /// One mood's clip for a teammate's video face, base64.
+    #[serde(rename = "look.clip_set")]
+    LookClipSet {
+        persona_id: String,
+        mood: Mood,
+        mime_type: String,
+        data: String,
+    },
+    /// Removes one mood's clip.
+    #[serde(rename = "look.clip_clear")]
+    LookClipClear { persona_id: String, mood: Mood },
+    /// The drawn face's SVG, as text. The desk turns away what is plainly
+    /// not a drawing; the window cleans what it inlines either way.
+    #[serde(rename = "look.drawing_set")]
+    LookDrawingSet { persona_id: String, svg: String },
+    /// Removes the drawn face's SVG.
+    #[serde(rename = "look.drawing_clear")]
+    LookDrawingClear { persona_id: String },
+    /// A kept clip or drawing, by the hash on the teammate's look, a part at a time
+    /// from `offset`, as `avatar.read` answers a picture. Any seat may read
+    /// one: a clip is no more private than the picture it moves.
+    #[serde(rename = "look.clip_read")]
+    LookClipRead {
+        persona_id: String,
+        hash: String,
+        #[serde(default)]
+        offset: i64,
+    },
     /// Where to notify this phone: the token its push service issued, and
     /// which platform it is for. Sent by the phone after it connects.
     #[serde(rename = "mobile.push_register")]
