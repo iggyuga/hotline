@@ -28,10 +28,13 @@
 //! all is its own configuration and not Hotline's — see [`containment_notice`].
 
 mod auth;
+pub(crate) mod catalog;
 mod install;
 mod live;
 pub mod models;
+pub mod modes;
 mod oauth_proxy;
+pub(crate) mod plan;
 pub mod registry;
 mod session;
 mod translate;
@@ -572,7 +575,11 @@ impl Driver for ChildAgent {
         // again behind it, for the next.
         registry::refresh_in_background(&self.root);
         registry::install(&self.root, &self.backend_id).await?;
-        let launch = registry::launch(&self.root, &self.backend_id)?;
+        let launch = modes::launch_for(
+            &self.backend_id,
+            persona.mode_id.as_deref(),
+            registry::launch(&self.root, &self.backend_id)?,
+        );
         *lock(&self.launch) = Some(launch.clone());
         *lock(&self.persona) = Some(persona.clone());
         let bound = if registry::started_before(&self.root, &launch) {
@@ -819,7 +826,9 @@ impl Driver for ChildAgent {
         }
         self.live.settle_permissions();
         // Work the agent took up by itself has no prompt to answer the
-        // cancel, so it is ended here, and what it was saying goes with it.
+        // cancel, so it is ended here. What it had said is kept, as a
+        // stopped turn's is: dropped, its words would stay drawn with no
+        // line to settle them.
         let unprompted = {
             let mut updates = lock(&self.live.updates);
             lock(&self.live.unprompted_open)
@@ -827,7 +836,9 @@ impl Driver for ChildAgent {
                 .and_then(|_| updates.take())
         };
         if let Some(sender) = unprompted {
-            lock(&self.live.open).take();
+            if let Some(said) = self.live.take_open() {
+                let _ = sender.try_send(said);
+            }
             let _ = sender.try_send(Update::Turn {
                 stop_reason: "aborted".into(),
                 usage: None,

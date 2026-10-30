@@ -1,12 +1,13 @@
 import { useEffect, useRef, useState } from "react";
 import type { FolderGrant, Persona, ScheduledJob, SessionInfo } from "../generated/contract";
-import { chordKeys } from "../chords";
+import { PaneClose } from "../ui/PaneClose";
 import { CloseIcon, FolderIcon, PlusIcon, RevealIcon, TrashIcon } from "../icons";
 import { confirmRemove, confirmRemovePicture } from "../native";
 import { chooseFolder, revealLabel, showPath } from "../serverFiles";
 import { useRoomRead } from "../roomReads";
 import { useRoomSettings } from "../room";
 import { MAX_PINS } from "../pins";
+import { voiceLabel } from "../useFor";
 import { Avatar } from "../ui/Avatar";
 import { Band } from "../ui/Band";
 import { Picker } from "../ui/Menu";
@@ -86,6 +87,14 @@ export function Teammate({
 		setPathShown(false);
 	}, [persona.id]);
 
+	// Opened on a harness teammate, the core looks at its agent when due and
+	// reads its plan when old, so the modes the agent offers are here to
+	// choose before the teammate ever runs; the row comes with the roster.
+	useEffect(() => {
+		if (hotline) return;
+		void wire.command("plan.refresh", { personaId: persona.id }).catch(() => {});
+	}, [hotline, persona.id]);
+
 	// The goal opens as tall as its text, up to the card's four lines, and
 	// from there it is the person's to drag taller; typing never undoes that.
 	// biome-ignore lint/correctness/useExhaustiveDependencies: only a new teammate resizes it.
@@ -94,7 +103,7 @@ export function Teammate({
 		if (!field) return;
 		field.style.height = "0";
 		const line = Number.parseFloat(field.ownerDocument.defaultView?.getComputedStyle(field).lineHeight ?? "") || 20;
-		field.style.height = `${Math.min(field.scrollHeight, line * 4 + 4)}px`;
+		field.style.height = `${Math.min(field.scrollHeight, line * 4 + 12)}px`;
 	}, [persona.id]);
 
 	const backends = useRoomRead("backends.list", "", !hotline && !session.agentName);
@@ -183,9 +192,7 @@ export function Teammate({
 		<aside className="inspector" aria-label={`${persona.name}'s settings`}>
 			<Band>
 				<h2 className="eyebrow min-w-0 flex-1 truncate pl-1">Teammate</h2>
-				<button type="button" className="control btn-icon" title={`Close (${chordKeys("close")})`} aria-label="Close" onClick={onClose}>
-					<CloseIcon />
-				</button>
+				<PaneClose onClose={onClose} />
 			</Band>
 			<Scroll>
 				<div className="flex flex-col gap-5 px-4 pb-4 pt-2">
@@ -247,6 +254,7 @@ export function Teammate({
 								<textarea
 									ref={goalField}
 									aria-label="Goal"
+									title="Saved as AGENTS.md"
 									className="profile-goal"
 									rows={1}
 									placeholder="What this teammate is for"
@@ -258,7 +266,8 @@ export function Teammate({
 						</div>
 						<VoiceRow persona={persona} disabled={busy} onSave={save} />
 						<div className="group-row">
-							<RowText title="Team lead" value={leader?.name ?? "none"} />
+							{/* On the lead's own sheet the row and its key say it; elsewhere it names who leads. */}
+							<RowText title="Team lead" {...(lead ? {} : { value: leader?.name ?? "none" })} />
 							<button
 								type="button"
 								className="control btn-quiet btn-sm -mr-1.5"
@@ -429,13 +438,13 @@ export function Teammate({
 	);
 }
 
-/** What the desk speaks with now, and the voices that model offers. */
-type Speaking = { providerId: string; modelId: string; voice?: string; voices: string[] };
+/** What the desk speaks with now, the voices that model offers, and its name when the desk lists one. */
+type Speaking = { providerId: string; modelId: string; voice?: string; voices: string[]; label?: string };
 
 /**
  * What calls speak with and its voices, or null while the desk cannot speak:
  * the voice front when the desk runs one (Grok Voice, GPT-Live, GPT
- * Realtime), else Legacy voice's speaking model.
+ * Realtime), else Turn by turn's Speech model.
  */
 function useSpeaking(): Speaking | null {
 	const status = useRoomRead("voice.status");
@@ -443,23 +452,20 @@ function useSpeaking(): Speaking | null {
 	if (status === undefined || options === undefined) return null;
 	if (status.front !== undefined) return status.front;
 	const tts = status.tts;
-	const voices = options.tts.options
+	const model = options.tts.options
 		.find((provider) => provider.providerId === tts?.providerId)
-		?.models.find((model) => model.id === tts?.modelId)?.voices;
-	return tts === undefined || voices === undefined || voices.length === 0 ? null : { ...tts, voices };
-}
-
-/** Voices read as names: "eve" is Eve. */
-function voiceName(voice: string): string {
-	return voice.charAt(0).toUpperCase() + voice.slice(1);
+		?.models.find((one) => one.id === tts?.modelId);
+	const voices = model?.voices;
+	if (tts === undefined || voices === undefined || voices.length === 0) return null;
+	return { ...tts, voices, ...(model?.label !== undefined ? { label: model.label } : {}) };
 }
 
 const DESK_VOICE = "";
 
 /**
  * The voice this teammate answers a direct call in. It is one of the voices
- * of whatever calls speak with now, the voice front or Legacy voice's
- * speaking model; a voice picked for another reads as the desk's, which is
+ * of whatever calls speak with now, the live model or Turn by turn's Speech
+ * model; a voice picked for another reads as the desk's, which is
  * what a call would use.
  */
 function VoiceRow({ persona, disabled, onSave }: { persona: Persona; disabled: boolean; onSave(patch: Partial<Persona>): void }) {
@@ -472,8 +478,8 @@ function VoiceRow({ persona, disabled, onSave }: { persona: Persona; disabled: b
 			: DESK_VOICE;
 	const desk = speaking.voice ?? speaking.voices[0];
 	const choices = [
-		{ id: DESK_VOICE, name: desk === undefined ? "The desk's" : `The desk's · ${voiceName(desk)}` },
-		...speaking.voices.map((voice) => ({ id: voice, name: voiceName(voice) })),
+		{ id: DESK_VOICE, name: desk === undefined ? "The desk's" : `The desk's · ${voiceLabel(desk, speaking.label)}` },
+		...speaking.voices.map((voice) => ({ id: voice, name: voiceLabel(voice, speaking.label) })),
 	];
 	return (
 		<div className="group-row">
@@ -503,7 +509,10 @@ function folderName(path: string): string {
 
 /**
  * An ACP teammate's reach is the harness's own. What Hotline can offer is
- * the runtime mode the harness advertised, if any.
+ * the runtime mode the harness advertised, if any: the live session's, or
+ * at rest the modes its agent last offered here with the teammate's own
+ * choice current. A mode chosen at rest is kept on the teammate and set on
+ * its next session before the first prompt.
  */
 function HarnessRows({
 	personaId,
@@ -524,24 +533,25 @@ function HarnessRows({
 			<div className="group-row">
 				<RowText title={`Managed by ${harness}`} />
 			</div>
-			<div className="group-row">
-				<RowText title={modeLabel} {...(session.modes.length === 0 ? { value: "not advertised" } : {})} />
-				{session.modes.length > 0 && (
+			{/* An agent that has offered no modes here has nothing to choose, so no row. */}
+			{session.modes.length > 0 && (
+				<div className="group-row">
+					<RowText title={modeLabel} />
 					<Picker
-						value={session.currentModeId ?? ""}
-						choices={session.modes}
-						placeholder={modeLabel}
-						label={modeLabel}
-						disabled={disabled}
-						onChange={(modeId) => {
-							onRefusal(null);
-							void wire
-								.command("session.set_mode", { personaId, modeId })
-								.catch((error: Error) => onRefusal(error.message));
-						}}
-					/>
-				)}
-			</div>
+							value={session.currentModeId ?? ""}
+							choices={session.modes}
+							placeholder={modeLabel}
+							label={modeLabel}
+							disabled={disabled}
+							onChange={(modeId) => {
+								onRefusal(null);
+								void wire
+									.command("session.set_mode", { personaId, modeId })
+									.catch((error: Error) => onRefusal(error.message));
+							}}
+						/>
+				</div>
+			)}
 		</>
 	);
 }

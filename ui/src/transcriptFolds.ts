@@ -30,18 +30,79 @@ export function sideOf(block: Block): Side {
  * bubble that will still grow, cut the way the desk will write it and under
  * the ids it will use, so the written lines replace them in place.
  */
-/** The written events as rows: runs of thoughts and tool calls fold into one block of steps. */
-export function toBlocks(events: TranscriptEvent[]): Block[] {
+/**
+ * A reply said on a call keeps what was heard on its first bubble, and the
+ * bubbles after it (`id-2`, `id-3`…) are the rest of its written version.
+ * When both versions are the same words, the heard copy repeats bubbles
+ * already on screen, so it is dropped. In the call's own thread, a reply
+ * whose versions differ is one row: what was heard, with the whole written
+ * version folded under it rather than split across the rows that follow.
+ */
+export function heardOnce(events: TranscriptEvent[], call: boolean): TranscriptEvent[] {
+	const byId = new Map(events.map((event) => [event.id, event]));
+	const folded = new Set<string>();
+	const replaced = new Map<string, TranscriptEvent>();
+	for (const event of events) {
+		if (event.kind !== "agent" || event.spoken === undefined || event.spoken.trim() === "") continue;
+		const parts = [event.text];
+		const rest: string[] = [];
+		for (let index = 1; ; index += 1) {
+			const next = byId.get(bubbleId(event.id, index));
+			if (next?.kind !== "agent") break;
+			parts.push(next.text);
+			rest.push(next.id);
+		}
+		const written = parts.join("\n\n");
+		if (sameWords(event.spoken, written)) {
+			const { spoken: _heard, ...shown } = event;
+			replaced.set(event.id, shown);
+		} else if (call && rest.length > 0) {
+			replaced.set(event.id, { ...event, text: written });
+			for (const id of rest) folded.add(id);
+		}
+	}
+	if (replaced.size === 0) return events;
+	return events.flatMap((event) => (folded.has(event.id) ? [] : [replaced.get(event.id) ?? event]));
+}
+
+function sameWords(a: string, b: string): boolean {
+	const words = (text: string) => text.replace(/\s+/g, " ").trim();
+	return words(a) === words(b);
+}
+
+/**
+ * The written events as rows. A turn's thoughts and tool calls, wherever they
+ * fell between its bubbles, fold into one block of steps that sits under its
+ * last bubble, just above the line that ends it: the work is read as a whole,
+ * once the turn has said what it came to. A turn with no end yet (still
+ * running) has its block last, `open`. A message from the person ends a turn
+ * that never wrote its end. A call's transcript keeps each run of steps where
+ * it fell (`inline`), between the lines said aloud around it.
+ */
+export function toBlocks(events: TranscriptEvent[], inline = false): Block[] {
 	const blocks: Block[] = [];
+	let group: { id: string; ts: number; items: Step[] } | null = null;
+	const close = () => {
+		if (group === null) return;
+		const last = blocks[blocks.length - 1];
+		// Stamped as the bubble it follows, so it never draws a time line of its own.
+		const after = last === undefined ? group.ts : last.kind === "event" ? last.event.ts : last.ts;
+		blocks.push({ kind: "steps", id: group.id, ts: Math.max(group.ts, after), items: group.items });
+		group = null;
+	};
 	for (const event of events) {
 		if (event.kind === "computer_pull") continue;
 		if (event.kind === "thought" || event.kind === "tool") {
-			const tail = blocks[blocks.length - 1];
-			if (tail?.kind === "steps") tail.items.push(event);
-			else blocks.push({ kind: "steps", id: event.id, ts: event.ts, items: [event] });
-		} else {
-			blocks.push({ kind: "event", event });
+			group ??= { id: event.id, ts: event.ts, items: [] };
+			group.items.push(event);
+			continue;
 		}
+		if (inline || event.kind === "turn" || event.kind === "user") close();
+		blocks.push({ kind: "event", event });
+	}
+	if (group !== null) {
+		const { id, ts, items }: { id: string; ts: number; items: Step[] } = group;
+		blocks.push({ kind: "steps", id, ts, items, open: true });
 	}
 	return blocks;
 }
@@ -67,20 +128,25 @@ export function withStreaming(written: Block[], streaming: Streaming[]): Block[]
 			});
 			continue;
 		}
+		// A thought being written joins the running turn's steps.
 		const thought: Step = { kind: "thought", id: one.messageId, ts: one.ts, text: one.text };
-		const tail = blocks[blocks.length - 1];
-		if (tail?.kind === "steps") blocks[blocks.length - 1] = { ...tail, items: [...tail.items, thought] };
-		else blocks.push({ kind: "steps", id: thought.id, ts: thought.ts, items: [thought] });
+		const at = blocks.findLastIndex((block) => block.kind === "steps" && block.open === true);
+		const open = blocks[at];
+		if (open?.kind === "steps") blocks[at] = { ...open, items: [...open.items, thought] };
+		else blocks.push({ kind: "steps", id: thought.id, ts: thought.ts, items: [thought], open: true });
 	}
 	return blocks;
 }
 
 /**
- * The runs of steps in a tape, in order, each under the id its caption
- * opens it by. What is streaming joins the last run, as it does on screen.
+ * The turns' steps in a tape, in order, each under the id its caption opens
+ * it by, `open` while its turn has not ended. What is streaming joins the
+ * running turn's, as it does on screen.
  */
-export function stepRuns(events: TranscriptEvent[], streaming: Streaming[]): { id: string; items: Step[] }[] {
-	return withStreaming(toBlocks(events), streaming).flatMap((block) => (block.kind === "steps" ? [{ id: block.id, items: block.items }] : []));
+export function stepRuns(events: TranscriptEvent[], streaming: Streaming[]): { id: string; items: Step[]; open?: boolean }[] {
+	return withStreaming(toBlocks(events), streaming).flatMap((block) =>
+		block.kind === "steps" ? [{ id: block.id, items: block.items, ...(block.open === true ? { open: true } : {}) }] : [],
+	);
 }
 
 /**
@@ -96,12 +162,6 @@ export function runEnding(events: TranscriptEvent[], items: Step[]): "done" | "s
 		if (event.kind === "turn") return event.stopReason === "end_turn" ? "done" : "stopped";
 	}
 	return "done";
-}
-
-/** "12 steps", "12 steps · one failed": the caption, and the work pane's line. */
-export function stepsSummary(items: Step[]): string {
-	const failed = items.some((one) => one.kind === "tool" && one.status === "failed");
-	return `${items.length} ${items.length === 1 ? "step" : "steps"}${failed ? " · one failed" : ""}`;
 }
 
 /** Only an operator message from this turn can be offered again. A schedule,

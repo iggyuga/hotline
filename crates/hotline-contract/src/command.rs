@@ -37,8 +37,9 @@ pub enum Command {
         stream_audio: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_mode: Option<VoiceInputMode>,
-        /// Omitted: use Settings. `front` requires live; `pipeline` is the
-        /// person's explicit Legacy choice. A failed live call never changes mode.
+        /// Omitted: use Settings. `front` requires a live model; `pipeline`
+        /// is the person's explicit choice of Turn by turn for this call. A
+        /// failed live call never changes mode.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         mode: Option<VoiceCallMode>,
         /// The rate of the microphone audio a front call will send:
@@ -84,7 +85,8 @@ pub enum Command {
         data: String,
         duration_ms: u32,
     },
-    /// Local Legacy capture owns the floor before a finalized clip or text arrives.
+    /// A Turn by turn caller's own capture has the floor before a finalized
+    /// clip or text arrives.
     #[serde(rename = "voice.input_state")]
     VoiceInputState { call_id: String, speaking: bool },
     #[serde(rename = "voice.interrupt")]
@@ -644,6 +646,12 @@ pub enum Command {
         config_id: String,
         value: String,
     },
+    /// The model picker opened on this teammate: its login's plan is read
+    /// again, out of band, when the reading kept is two minutes old, and
+    /// otherwise left as it is. Answers at once; the reading arrives on the
+    /// `SessionInfo.planUsage` of every teammate on that login.
+    #[serde(rename = "plan.refresh")]
+    PlanRefresh { persona_id: String },
     /// Answers a permission card the agent is waiting behind. Refused when
     /// nothing is waiting any more — the turn ended, the session stopped, or
     /// somebody else answered first — so a stale card cannot silently let an
@@ -819,6 +827,11 @@ pub enum Command {
     /// A peek: never wakes the container.
     #[serde(rename = "computer.status")]
     ComputerStatus { persona_id: String },
+    /// Brings the computer up from the teammate's pane, with the session it
+    /// serves: a teammate at rest starts, and a running one whose computer was
+    /// stopped is attached to it again between turns.
+    #[serde(rename = "computer.start")]
+    ComputerStart { persona_id: String },
     #[serde(rename = "computer.stop")]
     ComputerStop { persona_id: String },
     #[serde(rename = "computer.remove")]

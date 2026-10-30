@@ -5,7 +5,9 @@ import { type Block, type CallLink, type ScheduledEvent, type Step, groupCalls, 
 import { ArrowDownIcon, CheckIcon, ChevronDownIcon, ChevronRightIcon, ClockIcon, WarningIcon } from "../icons";
 import { dmOf, type Streaming } from "../tape";
 import { handedIn, handoffsUnderway, linkFailed, linkLine, namesSaid, threadOfLink } from "../links";
-import { activityOf } from "../activity";
+import { RESTING, type WorkMark, activityOf } from "../activity";
+import { pageOf, sitesRead, toolSteps } from "../turnFacts";
+import { glance } from "../glance";
 import { Glyph } from "../ui/Glyph";
 import { moves, useFace } from "../faces/face";
 import { FaceMark } from "../faces/FaceMark";
@@ -19,17 +21,19 @@ import {
 	deliveryLine,
 	deliveryMissed,
 	foldReactions,
+	heardOnce,
 	peerLine,
 	quotedLine,
 	retryForNotice,
 	type Run,
 	type Side,
 	sideOf,
+	stepRuns,
 	superseded,
 	toBlocks,
 	withStreaming,
 } from "../transcriptFolds";
-import { useCadence, useLanding, useScrollToEvent, useSleep, useSteady } from "./transcript/hooks";
+import { useCadence, useDone, useLanding, useScrollToEvent, useSleep, useSteady } from "./transcript/hooks";
 import { CallTools, Steps } from "./transcript/Steps";
 import { AgentSay, NamedSay, UserBubble, type ReactTarget, type ReplyTarget } from "./transcript/Bubbles";
 import { CredentialAsk } from "./transcript/CredentialAsk";
@@ -48,7 +52,6 @@ export {
 	retryForNotice,
 	runEnding,
 	stepRuns,
-	stepsSummary,
 	superseded,
 	turnCauseLine,
 } from "../transcriptFolds";
@@ -88,6 +91,7 @@ export function Transcript({
 	personaId,
 	name,
 	avatarHash,
+	goal,
 	people,
 	events,
 	streaming,
@@ -105,6 +109,8 @@ export function Transcript({
 	onOpenWork,
 	workOpen,
 	onProviders,
+	onStop,
+	onMark,
 	thread,
 	more = false,
 	onEarlier,
@@ -115,6 +121,8 @@ export function Transcript({
 	name: string;
 	/** The teammate's picture, when it has one. */
 	avatarHash?: string | undefined;
+	/** What the teammate is for: said under its name before anything else is. */
+	goal?: string | undefined;
 	/** Every teammate by id, for the colleagues a line names. */
 	people?: ReadonlyMap<string, Person> | undefined;
 	events: TranscriptEvent[];
@@ -157,6 +165,14 @@ export function Transcript({
 	workOpen?: string | null | undefined;
 	/** Opens Settings › Providers, from a card saying no provider is connected. */
 	onProviders?(): void;
+	/** Stop on the work card while a turn runs, in the composer's place (Composer's `stopOnCard`). */
+	onStop?(): void;
+	/**
+	 * Where the mark goes when the composer carries it (the composer's bottom
+	 * row): the activity and whether it is going to sleep, or null. Given, the
+	 * transcript draws no card of its own.
+	 */
+	onMark?: ((mark: WorkMark | null) => void) | undefined;
 	/** Older lines are on the desk, above what is loaded. */
 	more?: boolean;
 	/** Loads them: a page, or back as far as one line. */
@@ -197,7 +213,7 @@ export function Transcript({
 	}, [events]);
 	const answered = useMemo(() => superseded(events), [events]);
 	const reacted = useMemo(() => foldReactions(events), [events]);
-	const written = useMemo(() => toBlocks(events), [events]);
+	const written = useMemo(() => toBlocks(heardOnce(events, thread?.kind === "call"), thread?.kind === "call"), [events, thread?.kind]);
 	const onJump = useCallback((eventId: string) => setJumped({ eventId, at: Date.now() }), []);
 	/* A row is skipped while its props are the same, so the thread it is
 	 * handed is made once, not once per render. */
@@ -332,8 +348,25 @@ export function Transcript({
 	const faces = useFacePrefs();
 	const face = useFace(personaId);
 	const queued = hidden.size > 0;
-	const currentActivity = useMemo(() => live || queued ? activityOf(events, streaming, queued) : null, [live, queued, events, streaming]);
+	const latestRun = useMemo(() => stepRuns(events, streaming).at(-1), [events, streaming]);
+	const currentActivity = useMemo(() => {
+		if (!live && !queued) return null;
+		const now = activityOf(events, streaming, queued);
+		// At work with its tools, the card says what in a few words ("Running cargo test"), as the peek's last line does.
+		if (!["read", "search", "edit", "execute", "doing"].includes(now.phase) || latestRun === undefined) return now;
+		const line = glance(latestRun.items, true).at(-1);
+		if (line === undefined) return now;
+		// Reading the web: the sites of the pages read so far stand beside the words.
+		const newest = line.steps.at(-1);
+		const reading = newest !== undefined && pageOf(newest) !== null;
+		return { ...now, word: line.text, ...(reading ? { sites: sitesRead(latestRun.items) } : {}) };
+	}, [live, queued, events, streaming, latestRun]);
 	const { activity, sleeping } = useSleep(personaId, useLanding(personaId, useSteady(currentActivity)));
+	const steps = latestRun === undefined ? 0 : toolSteps(latestRun.items).length;
+	const done = useDone(personaId, activity, latestRun?.items);
+	useEffect(() => {
+		onMark?.(activity !== null ? { activity, sleeping, count: steps } : done !== null ? { activity: RESTING, sleeping: false, done } : null);
+	}, [onMark, activity, sleeping, steps, done]);
 
 	// A thread is said once: as its answer when one came back, else as its
 	// marker. Your own answer to a card is on the card, so it draws no row.
@@ -371,7 +404,7 @@ export function Transcript({
 			<div className="flex flex-1 flex-col items-center justify-center gap-3 px-6 pb-16">
 				<Avatar id={personaId} name={name} size={48} hash={avatarHash} />
 				<p className="text-lg font-semibold">{name}</p>
-				<p className="text-center text-sm text-ink-3">Nothing said yet. Say hello below.</p>
+				<p className="max-w-[360px] text-center text-md text-ink-2">{goal?.trim() ? goal.trim() : "Nothing said yet. Say hello below."}</p>
 			</div>
 		);
 	}
@@ -398,6 +431,9 @@ export function Transcript({
 					</button>
 				)}
 				{blocks.map((block, index) => {
+					// A running turn's steps are the composer's to show, and the
+					// pane's; its caption comes once the turn has ended.
+					if (block.kind === "steps" && block.open === true && live && onOpenWork !== undefined) return null;
 					const previous = blocks[index - 1];
 					const stamp =
 						!isChapter(block) &&
@@ -410,7 +446,7 @@ export function Transcript({
 					};
 					return (
 						<div key={id} data-event-id={id} className="tape-row">
-							{stamp && <p className="rule-line rule-line-plain">{stampText(block_ts(block))}</p>}
+							{stamp && <p className="rule-line rule-line-plain tape-stamp">{stampText(block_ts(block))}</p>}
 							{block.kind === "scheduled" ? (
 								<ScheduledGroup name={block.name} runs={block.runs} />
 							) : block.kind === "calls" ? (
@@ -421,7 +457,7 @@ export function Transcript({
 								<Steps
 									id={block.id}
 									items={block.items}
-									live={live && index === blocks.length - 1}
+									live={live && block.open === true}
 									shown={workShown}
 									{...(onOpenWork !== undefined ? { onOpenWork, open: workOpen === block.id } : {})}
 								/>
@@ -461,20 +497,26 @@ export function Transcript({
 				)}
 			</div>
 		</Scroll>
-		{activity !== null && (
+		{activity !== null && onMark === undefined && (
 			<div className="ambient">
 				<div className="mx-auto w-full max-w-[46rem] px-6">
-					<button
-						type="button"
-						className="ambient-mark"
-						data-sleeping={sleeping || undefined}
-						aria-expanded={onOpenWork !== undefined ? workOpen === null : workShown}
-						title={(onOpenWork !== undefined ? workOpen === null : workShown) ? "Hide the work" : "Show the work"}
-						onClick={() => (onOpenWork !== undefined ? onOpenWork(null) : setWorkShown((was) => !was))}
-					>
-						{faces.mark && moves(face) ? <FaceMark personaId={personaId} phase={activity.phase} /> : <Glyph phase={activity.phase} />}
-						{activity.word !== "" && <span className="ambient-word">{activity.word}</span>}
-					</button>
+					<div className="ambient-card" data-sleeping={sleeping || undefined}>
+						<button
+							type="button"
+							className="ambient-mark"
+							aria-expanded={onOpenWork !== undefined ? workOpen === null : workShown}
+							title={(onOpenWork !== undefined ? workOpen === null : workShown) ? "Hide the work" : "Show the work"}
+							onClick={() => (onOpenWork !== undefined ? onOpenWork(null) : setWorkShown((was) => !was))}
+						>
+							{faces.mark && moves(face) ? <FaceMark personaId={personaId} phase={activity.phase} /> : <Glyph phase={activity.phase} />}
+							{activity.word !== "" && <span className="ambient-word">{activity.word}</span>}
+						</button>
+						{onStop !== undefined && !sleeping && (
+							<button type="button" className="ambient-stop" title="Interrupt (Esc)" onClick={onStop}>
+								Stop
+							</button>
+						)}
+					</div>
 				</div>
 			</div>
 		)}
@@ -585,14 +627,14 @@ const Row = memo(function Row({
 		case "user":
 			if (thread.kind === "call") return <>
                 <p className="said-name text-right">You</p>
-                <UserBubble event={event} quote={quote} run={run} reactions={worn} onJump={onJump} {...(onReply !== undefined ? { onReply } : {})} />
+                <UserBubble personaId={personaId} event={event} quote={quote} run={run} reactions={worn} onJump={onJump} {...(onReply !== undefined ? { onReply } : {})} />
             </>;
 			return event.scheduled !== undefined ? (
 				<ScheduledLine name={event.scheduled.name} prompt={event.text} />
 			) : speakers !== undefined ? (
 				<NamedSay name={speakers.mine === "user" ? speakers.me : speakers.them} mine={speakers.mine === "user"} text={event.text} />
 			) : (
-				<UserBubble event={event} quote={quote} run={run} reactions={worn} onJump={onJump} {...(onReply !== undefined ? { onReply } : {})} />
+				<UserBubble personaId={personaId} event={event} quote={quote} run={run} reactions={worn} onJump={onJump} {...(onReply !== undefined ? { onReply } : {})} />
 			);
 
 		case "agent":

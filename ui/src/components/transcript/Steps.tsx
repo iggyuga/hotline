@@ -1,9 +1,10 @@
-import { memo, useMemo, useState } from "react";
+import { memo, useEffect, useMemo, useRef, useState } from "react";
 import type { ToolOutput, ToolStatus } from "../../generated/contract";
 import type { Step } from "../../scheduledRuns";
 import { ChevronDownIcon, ChevronRightIcon } from "../../icons";
 import { joinThoughts, outputText, stepTitle } from "../../stepText";
-import { stepsSummary } from "../../transcriptFolds";
+import { sitesOf, summaryOf, summaryWords } from "../../turnFacts";
+import { Favicons } from "../Favicon";
 
 /**
  * The machinery between two messages, as one caption: a count, closed
@@ -30,8 +31,10 @@ export const Steps = memo(function Steps({
 	const [toggled, setToggled] = useState(false);
 	const inPane = onOpenWork !== undefined;
 	const open = inPane ? false : live ? shown : toggled;
-	const summary = stepsSummary(items);
-	const failed = items.some((one) => one.kind === "tool" && one.status === "failed");
+	const summary = useMemo(() => summaryOf(items), [items]);
+	const sites = useMemo(() => sitesOf(items), [items]);
+	// The sites stand for the sources, so the words leave them out.
+	const words = summary.steps === 0 ? { said: "Thought it through", failed: null } : summaryWords(summary, { sources: false });
 
 	return (
 		<div className="my-2">
@@ -42,7 +45,9 @@ export const Steps = memo(function Steps({
 					aria-expanded={inPane ? paneOpen === true : open}
 					onClick={() => (inPane ? onOpenWork(id) : setToggled(!open))}
 				>
-					<span className={`truncate ${failed ? "text-danger" : ""}`}>{summary}</span>
+					<Favicons sites={sites} size={16} total={summary.sources} />
+					<span className="truncate">{words.said}</span>
+					{words.failed !== null && <span className="shrink-0 text-danger">· {words.failed}</span>}
 					{open ? <ChevronDownIcon /> : <ChevronRightIcon />}
 				</button>
 			)}
@@ -60,7 +65,17 @@ export const Steps = memo(function Steps({
  * "Thinking" row, since harnesses send thinking in pieces that break
  * mid-sentence, and a tool with its output.
  */
-export function StepRows({ items, settled = false }: { items: Step[]; /** The turn is over: nothing in it is still running. */ settled?: boolean }) {
+export function StepRows({
+	items,
+	settled = false,
+	openId,
+}: {
+	items: Step[];
+	/** The turn is over: nothing in it is still running. */
+	settled?: boolean;
+	/** The row to open on arrival, brought into view: the one pressed in the peek. */
+	openId?: string | undefined;
+}) {
 	const rows: ({ kind: "thinking"; id: string; pieces: string[] } | Extract<Step, { kind: "tool" }>)[] = [];
 	for (const item of items) {
 		const last = rows[rows.length - 1];
@@ -71,7 +86,7 @@ export function StepRows({ items, settled = false }: { items: Step[]; /** The tu
 	}
 	return rows.map((row, at) =>
 		row.kind === "thinking" ? (
-			<Thought key={row.id} id={row.id} text={joinThoughts(row.pieces)} live={!settled && at === rows.length - 1} />
+			<Thought key={row.id} id={row.id} text={joinThoughts(row.pieces)} live={!settled && at === rows.length - 1} startOpen={row.id === openId} />
 		) : (
 			<Tool
 				key={row.id}
@@ -80,19 +95,41 @@ export function StepRows({ items, settled = false }: { items: Step[]; /** The tu
 				// A harness that never closed a call leaves it running on the tape after the turn ended.
 				status={settled && (row.status === "in_progress" || row.status === "pending") ? "completed" : row.status}
 				output={row.output}
+				startOpen={row.id === openId}
 			/>
 		),
 	);
 }
 
+/** A row asked to open on arrival is brought into view once, where its pane can show it. */
+function useArrival(startOpen: boolean) {
+	const row = useRef<HTMLDivElement>(null);
+	useEffect(() => {
+		if (startOpen) row.current?.scrollIntoView({ block: "nearest" });
+	}, [startOpen]);
+	return row;
+}
+
 /** What the agent was thinking: "Thinking" until pressed, the whole thought after. */
-function Thought({ id, text, live }: { id: string; text: string; /** Still arriving. */ live: boolean }) {
-	const [open, setOpen] = useState(false);
+function Thought({
+	id,
+	text,
+	live,
+	startOpen,
+}: {
+	id: string;
+	text: string;
+	/** Still arriving. */
+	live: boolean;
+	startOpen: boolean;
+}) {
+	const [open, setOpen] = useState(startOpen);
+	const row = useArrival(startOpen);
 	return (
-		<div data-step-id={id}>
+		<div ref={row} data-step-id={id}>
 			<button type="button" className="step" aria-expanded={open} onClick={() => setOpen((was) => !was)}>
 				<span aria-hidden="true" className={`step-mark ${live ? "beat" : ""}`} style={{ boxShadow: "inset 0 0 0 1.5px var(--ink-4)" }} />
-				<span className="step-title font-sans italic text-ink-3">Thinking</span>
+				<span className="step-title text-ink-3">Thinking</span>
 				{open ? <ChevronDownIcon className="shrink-0 text-ink-3" /> : <ChevronRightIcon className="shrink-0 text-ink-3" />}
 			</button>
 			{open && <div className="step-out font-sans not-italic">{text}</div>}
@@ -113,17 +150,20 @@ function Tool({
 	title,
 	status,
 	output,
+	startOpen,
 }: {
 	id: string;
 	title: string;
 	status: ToolStatus;
 	output: ToolOutput[] | undefined;
+	startOpen: boolean;
 }) {
-	const [open, setOpen] = useState(false);
 	// Some harnesses record an empty text output; that is nothing to open.
 	const hasOutput = output !== undefined && output.some((one) => one.type === "diff" || one.text.trim() !== "");
+	const [open, setOpen] = useState(startOpen && hasOutput);
+	const row = useArrival(startOpen);
 	return (
-		<div data-step-id={id}>
+		<div ref={row} data-step-id={id}>
 			<button
 				type="button"
 				className="step"
@@ -149,7 +189,7 @@ function Tool({
 }
 
 /** A tool's output, cleaned once per output rather than on every streamed word. */
-const StepOutput = memo(function StepOutput({ output }: { output: ToolOutput[] }) {
+export const StepOutput = memo(function StepOutput({ output }: { output: ToolOutput[] }) {
 	const parts = useMemo(
 		() => output.map((one) => ({ edit: one.type === "diff", text: outputText(one) })).filter((part) => part.text !== ""),
 		[output],

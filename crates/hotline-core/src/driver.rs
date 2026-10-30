@@ -63,6 +63,10 @@ pub struct DriverInfo {
     /// offered. The session copies this onto `SessionInfo.configs`.
     pub configs: Vec<SessionConfig>,
     pub capabilities: SessionCapabilities,
+    /// The account's plan limits as the agent last reported them: the
+    /// windows of its latest report, as of then. The room merges each into
+    /// the account's whole reading (`session/plan.rs`).
+    pub plan_usage: Option<crate::contract::PlanUsage>,
 }
 
 /// Whether the agent is speaking or thinking. The same distinction names a
@@ -99,6 +103,12 @@ pub enum Update {
         title: String,
         /// The tool's own name, which the UI picks an icon by.
         kind: String,
+    },
+    /// What the agent says a call does, in its own few words (a shell
+    /// command's description), for the step's glance (`glance::step_said`).
+    ToolSaid {
+        call_id: String,
+        words: String,
     },
     /// Structured mutations retained with the corresponding tool record.
     ToolFiles {

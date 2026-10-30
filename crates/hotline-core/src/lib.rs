@@ -13,9 +13,10 @@ pub use hotline_contract as contract;
 #[cfg(windows)]
 use hotline_support::process_windows;
 pub use hotline_support::{credentials, log_file, paths, room_lock};
-use hotline_support::{fence, images, thumbs};
+use hotline_support::{fence, images, lines, thumbs};
 pub mod desk;
 pub mod driver;
+pub mod glance;
 pub mod imagegen;
 pub mod import;
 pub(crate) mod link_preview;

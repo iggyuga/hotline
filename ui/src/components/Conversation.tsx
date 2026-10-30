@@ -1,6 +1,6 @@
 import { type ReactNode, type ComponentProps, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Attachment, ConfigChoice, Persona, RunningSubagent, ScheduledJob, SessionProcess, ThreadId, TranscriptEvent } from "../generated/contract";
-import { processLabel, shownState } from "../activity";
+import { type Activity, processLabel, shownState } from "../activity";
 import { sideTitle } from "../links";
 import { chordGlyph } from "../chords";
 import { openComputer, useComputerViewer } from "../computer";
@@ -14,13 +14,17 @@ import { moves, useFace } from "../faces/face";
 import { useFacePrefs } from "../faces/prefs";
 import { Avatar } from "../ui/Avatar";
 import { Band } from "../ui/Band";
+import { harnessMark } from "../ui/Mark";
 import { MenuButton, type MenuEntry } from "../ui/Menu";
 import { useNarrow } from "../narrow";
+import { useRoomRead } from "../roomReads";
 import { wire, type RosterEntry } from "../wire";
 import { CallStatus } from "./Call";
 import { Composer, isDown } from "./Composer";
 import { SessionPickers } from "./Pickers";
+import { PlanGauge } from "./PlanGauge";
 import { Starters, untouched } from "./Starters";
+import { AskCard, askLine, openAsks } from "./transcript/AskCard";
 import { reactionQuote, Transcript, type ReactTarget, type ReplyTarget, type ThreadRef } from "./Transcript";
 
 /**
@@ -107,9 +111,9 @@ export function Conversation({
 	threadOpen: ThreadId | undefined;
 	/** The threads pane is beside the conversation, listing what the band's side-thread chips would. */
 	paneOpen?: boolean;
-	/** The rail is out and names the teammate in its selected row; closed, the band names it beside its face. */
+	/** The rail is out with names and names the teammate in its selected row; closed or faces only, the band names it. */
 	railOpen?: boolean;
-	/** The work card, docked under the composer when the window is too narrow for it to float. */
+	/** The peek: a turn of work as a glance, standing up out of the composer over the conversation. */
 	dock?: ReactNode;
 }) {
 	const { persona, session } = entry;
@@ -135,6 +139,18 @@ export function Conversation({
 	/* A refusal the core handed up: a chapter that would not open, a message
 	 * that would not send. The band is the one place with room for a sentence. */
 	const [refused, setRefused] = useState<string | null>(null);
+	/* The mark at work, carried in the composer's bottom row rather than on a card of its own. */
+	const [mark, setMark] = useState<{ activity: Activity; sleeping: boolean } | null>(null);
+	/* The cards waiting on the person, answered from the composer: which is open there, or none.
+	 * With nothing left waiting it closes, and does not open by itself for the next one. */
+	const asks = useMemo(() => openAsks(events), [events]);
+	const [askAt, setAskAt] = useState<number | null>(null);
+	const anyAsk = asks.length > 0;
+	useEffect(() => {
+		if (!anyAsk) setAskAt(null);
+	}, [anyAsk]);
+	const askIndex = askAt === null || asks.length === 0 ? 0 : Math.min(askAt, asks.length - 1);
+	const asking = askAt !== null && asks.length > 0 ? asks[askIndex]! : null;
 
 	const send = useCallback(
 		(text: string, attachments: Attachment[]) => {
@@ -231,6 +247,22 @@ export function Conversation({
 		() => (screen === undefined ? undefined : () => void openComputer(personaId, persona.name, screen)),
 		[screen, personaId, persona.name],
 	);
+	const askPanel =
+		asking === null ? null : (
+			<div className="composer-ask">
+				{asks.length > 1 && (
+					<div className="composer-ask-head">
+						<span>
+							{askIndex + 1} of {asks.length}
+						</span>
+						<button type="button" className="composer-ask-next" onClick={() => setAskAt((at) => ((at ?? 0) + 1) % asks.length)}>
+							Next
+						</button>
+					</div>
+				)}
+				<AskCard key={asking.id} ask={asking} personaId={personaId} thread={dmOf(personaId)} ownerName={persona.name} onOpenScreen={openScreen} />
+			</div>
+		);
 	// Stable across renders, so the transcript's rows can skip a render while a reply streams.
 	const retryMessage = useCallback(
 		(message: Extract<TranscriptEvent, { kind: "user" }>) => {
@@ -272,10 +304,12 @@ export function Conversation({
 				<Transcript
 					personaId={personaId}
 					name={persona.name}
+					goal={persona.goal}
 					people={people}
 					events={shown}
 					streaming={streaming}
 					live={state === "thinking"}
+					onMark={setMark}
 					workingCalls={entry.workingCalls}
 					cornered={cornered}
 					focus={focus}
@@ -297,6 +331,33 @@ export function Conversation({
 					</div>
 				)}
 				<Composer
+					{...(asking !== null
+						? { above: askPanel }
+						: dock !== undefined
+							? { above: <div className="work-dock">{dock}</div> }
+							: {})}
+					{...(asks.length > 0
+						? {
+								work: {
+									// Open, the card above says the question; the strip only says what state it is.
+									activity: {
+										phase: "blocked" as const,
+										word: asks.length === 1 ? (asking !== null ? "Needs you" : `Needs you · ${askLine(asks[0]!)}`) : `${asks.length} things need you`,
+									},
+									sleeping: false,
+									open: asking !== null,
+									onToggle: () => setAskAt((at) => (at === null ? 0 : null)),
+								},
+							}
+						: mark !== null
+							? {
+									work: {
+										...mark,
+										open: workOpen === null,
+										onToggle: () => onOpenWork(null),
+									},
+								}
+							: {})}
 					onDraftChange={setDraftHasContent}
 					personaId={personaId}
 					name={persona.name}
@@ -324,7 +385,6 @@ export function Conversation({
 							}
 						: {})}
 				/>
-				{dock !== undefined && <div className="work-dock">{dock}</div>}
 			</div>
 		</section>
 	);
@@ -365,6 +425,14 @@ const ConversationBand = memo(function ConversationBand({
 	);
 	const scheduleDetail = next === null ? "Paused" : `Next ${nextText(next.nextAt)}`;
 
+	// The plan gauge's card names the agent the login is for; opening it
+	// asks for a fresh reading, which the core takes only when it is old.
+	const backends = useRoomRead("backends.list", "", true);
+	const agentName = backends?.find((one) => one.id === persona.backendId)?.name ?? (persona.backendId === "hotline" ? "Hotline Agent" : persona.backendId);
+	const refreshPlan = useCallback(() => {
+		void wire.command("plan.refresh", { personaId }).catch(() => {});
+	}, [personaId]);
+
 	/* A narrow band keeps the name and its keys; the schedule line folds into
 	 * the More menu, one press further away, rather than a band that clips it. */
 	const narrow = useNarrow();
@@ -379,15 +447,10 @@ const ConversationBand = memo(function ConversationBand({
 		});
 	}
 
-	// Four words, as the board's label rule asks (decision ui.tooltip-length):
-	// the rest lives where it is used, not in this menu.
-	const more: MenuEntry[] = [
-		{
-			kind: "heading",
-			text: persona.name,
-			...(persona.goal ? { detail: persona.goal } : {}),
-			icon: <Avatar id={persona.id} name={persona.name} size={28} hash={persona.avatar?.hash} />,
-		},
+	// The teammate's own actions, under who it is and what it runs on in the
+	// pill's menu. Four words, as the board's label rule asks (decision
+	// ui.tooltip-length): the rest lives where it is used, not in this menu.
+	const actions: MenuEntry[] = [
 		...folded,
 		{ kind: "item", id: "teammate", text: "Settings", checked: inspectorOpen, shortcut: chordGlyph("teammate"), onSelect: onToggleInspector },
 		{ kind: "item", id: "chapter", text: "New chapter", disabled: chapterBusy, onSelect: startChapter },
@@ -395,6 +458,13 @@ const ConversationBand = memo(function ConversationBand({
 		{ kind: "rule" },
 		{ kind: "item", id: "delete", text: "Remove", danger: true, onSelect: onDelete },
 	];
+	const teammate = {
+		name: persona.name,
+		goal: persona.goal,
+		face: (size: number) => <Avatar id={persona.id} name={persona.name} size={size} hash={persona.avatar?.hash} />,
+		working: state === "thinking",
+		actions,
+	};
 
 	// The call on the line, when it is to this teammate: its face then leads the call card.
 	const liveCall = useCall();
@@ -406,7 +476,8 @@ const ConversationBand = memo(function ConversationBand({
 				{ourCall !== null && <CallFace call={ourCall} persona={persona} />}
 				<Band>
 					{/* The rail's selected row names who this is; the band's left is the
-					 * window's to drag. With the rail closed the name comes back here. */}
+					 * window's to drag. With the rail closed or down to faces, the name
+					 * comes back here. */}
 					{!railOpen && ourCall === null && (
 						<span className="min-w-0 shrink truncate pl-1 text-lg font-semibold text-ink">{persona.name}</span>
 					)}
@@ -414,8 +485,7 @@ const ConversationBand = memo(function ConversationBand({
 	
 					<span className="min-w-0 flex-1" />
 	
-					<SessionPickers key={persona.id} entry={entry} models={models} onSaid={onSaid} onAddAccount={onProviders} />
-	
+
 					{/* Side threads still live: a chip each. They are conversations of
 					 * their own rather than this turn's work, so they stay in the band
 					 * when the subagents sit at the composer. They leave the band when
@@ -465,6 +535,14 @@ const ConversationBand = memo(function ConversationBand({
 						</button>
 					)}
 	
+					{/* The plan's gauge, while the teammate's login has a reading:
+					 * weekly outside, 5-hour inside, its card the plan's lines. */}
+					<PlanGauge
+						plan={session.planUsage}
+						agent={agentName}
+						mark={harnessMark(persona.backendId)}
+						onOpen={refreshPlan}
+					/>
 					{/* A computer on its way fills in where its button will be; the
 					 * conversation carries on around it. */}
 					{pulling !== null ? (
@@ -490,17 +568,19 @@ const ConversationBand = memo(function ConversationBand({
 							<ComputerIcon />
 						</button>
 					)}
-					{/* The teammate's face is its menu: who it is, Settings, New chapter,
-					 * Threads, Remove. It beats while the teammate works. */}
-					<MenuButton
-						className="control btn-icon band-face"
-						label={state === "thinking" ? `${persona.name}, working` : persona.name}
-						title={persona.name}
-						entries={more}
-					>
-						<Avatar id={persona.id} name={persona.name} size={24} hash={persona.avatar?.hash} />
-						{state === "thinking" && <span aria-hidden="true" className="band-face-beat beat" />}
-					</MenuButton>
+					{/* One pill in the corner: the model, its effort and the teammate's
+					 * face, which beats while it works. Its menu is who the teammate
+					 * is, what it runs on, and its actions: Settings, New chapter,
+					 * Threads, Remove. */}
+					<SessionPickers
+						key={persona.id}
+						entry={entry}
+						models={models}
+						onSaid={onSaid}
+						onAddAccount={onProviders}
+						teammate={teammate}
+						compact={narrow}
+					/>
 				</Band>
 				{callBar}
 			</div>

@@ -3,7 +3,11 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { Attachment, SessionState } from "../generated/contract";
 import type { Refill } from "./Conversation";
 import { VoiceMeter } from "./VoiceMeter";
-import { ArrowUpIcon, CloseIcon, HangUpIcon, MicIcon, PlusIcon, StopIcon, VoiceIcon } from "../icons";
+import { ArrowUpIcon, ChevronDownIcon, CloseIcon, HangUpIcon, MicIcon, PlusIcon, StopIcon, VoiceIcon } from "../icons";
+import type { WorkMark } from "../activity";
+import { type TurnSummary, summaryWords } from "../turnFacts";
+import { Favicons } from "./Favicon";
+import { Glyph } from "../ui/Glyph";
 import { readImage } from "@tauri-apps/plugin-clipboard-manager";
 import { pickAttachments, stage } from "../serverFiles";
 import { sizeText } from "../sizes";
@@ -67,6 +71,9 @@ export function Composer({
 	onClearReply,
 	onDraftChange,
 	corner,
+	above,
+	stopOnCard = false,
+	work,
 	focused = false,
 	embedded = false,
 }: {
@@ -85,6 +92,16 @@ export function Composer({
 	onDraftChange?(hasContent: boolean): void;
 	/** Keys that sit on the pill's top right, over the conversation's foot. */
 	corner?: ReactNode;
+	/** The peek, standing up out of the pill's top over the conversation's foot. */
+	above?: ReactNode;
+	/** Stop is on the work card above while a turn runs (Transcript's `onStop`), so the pill has none. */
+	stopOnCard?: boolean;
+	/**
+	 * What the teammate is doing, as the composer's bottom row while a turn
+	 * runs: the mark and a few words, between the plus and the keys. A press
+	 * grows the turn's steps (`above`) up inside the pill, and folds them.
+	 */
+	work?: ({ open: boolean; onToggle(): void } & WorkMark) | undefined;
 	/** Takes the keys while true: a conversation with nothing said yet has nothing else to do. */
 	focused?: boolean;
 	/**
@@ -354,10 +371,36 @@ export function Composer({
 		<div className="relative shrink-0 px-6 pb-4">
 			<div className="relative mx-auto w-full max-w-[46rem]">
 				{corner !== undefined && <div className="composer-corner">{corner}</div>}
-				<div className="composer">
+				{work === undefined && above}
+				<div className="composer" data-work={work !== undefined || undefined}>
+					{work !== undefined && work.open && above}
 					<button type="button" className="composer-key composer-attach" title="Attach a file" aria-label="Attach a file" onClick={() => void attach()}>
 						<PlusIcon />
 					</button>
+					{work !== undefined && (
+						<button
+							type="button"
+							className="composer-work"
+							data-sleeping={work.sleeping || undefined}
+							data-blocked={work.activity.phase === "blocked" || undefined}
+							data-done={work.done !== undefined || undefined}
+							aria-expanded={work.open}
+							title={work.open ? "Hide the steps" : "Show the steps"}
+							onClick={work.onToggle}
+						>
+							{work.done === undefined ? (
+								<>
+									<Glyph phase={work.activity.phase} />
+									<span className="composer-work-word">{work.activity.word || "Working"}</span>
+									{work.activity.sites !== undefined && <Favicons sites={work.activity.sites} size={16} />}
+									{work.count !== undefined && work.count > 0 && <span className="composer-work-count">{work.count}</span>}
+								</>
+							) : (
+								<DoneWords summary={work.done} />
+							)}
+							<ChevronDownIcon className="composer-work-chevron" />
+						</button>
+					)}
 					<div className="composer-body">
 						{sendingSince !== null && (
 							<p className="composer-sending" role="status">
@@ -471,7 +514,7 @@ export function Composer({
 							</p>
 						)}
 					</div>
-					{working && (
+					{working && !stopOnCard && (
 						<button type="button" className="composer-key composer-stop" title="Interrupt (Esc)" aria-label="Interrupt" onClick={onCancel}>
 							<StopIcon />
 						</button>
@@ -676,3 +719,14 @@ const MIME_BY_EXTENSION: Record<string, string> = {
 	xml: "application/xml",
 	zip: "application/zip",
 };
+
+/** The turn's work once it is over, for a moment before the row leaves: its counts, failures apart in red. */
+function DoneWords({ summary }: { summary: TurnSummary }) {
+	const words = summaryWords(summary);
+	return (
+		<>
+			<span className="composer-work-word">{words.said}</span>
+			{words.failed !== null && <span className="composer-work-failed">{words.failed}</span>}
+		</>
+	);
+}

@@ -157,6 +157,7 @@ answers itself (a phone's, a sign-in's, an upload's).
 | `session.cancel` | `{personaId}` | none |
 | `session.set_model` | `{personaId, modelId}` | `SessionInfo` |
 | `session.set_mode` | `{personaId, modeId}` | `SessionInfo` |
+| `plan.refresh` | `{personaId}` | none, at once; the model picker opened on that teammate. Its login's plan (one reading per harness login, kept across restarts) is read again, out of band, when the reading is over two minutes old, whether or not the teammate is running: Claude Code by its CLI's `get_usage` control request, Codex by `codex app-server`'s `account/rateLimits/read` (its session logs when that cannot be reached), Grok Build by xAI's billing endpoint; none sends a prompt (see security.md, "A harness login's plan, read out of band"). The reading arrives on `SessionInfo.planUsage` of every teammate on that login. An agent whose plan the desk does not read does nothing; an unknown teammate is refused |
 | `session.set_config` | `{personaId, configId, value}` | `SessionInfo`. A companion phone may set only a config the live session reports as an effort; any other is refused with "Change that on your desktop." |
 | `session.answer_permission` | `{personaId, requestId, optionId}` | none; `collab:` request ids are room-owned collaboration cards |
 | `agent.auth.start` | `{personaId, methodId}` | `{id}`; starts signing a harness teammate's agent in, by one of the methods its session offers. The attempt is this socket's: another socket naming its id is refused, and it ends when this socket closes |
@@ -434,12 +435,20 @@ roster carries each teammate's slot as `pin`.
 how a person writes it, and a `settings.update` patch that names it is
 refused. The core writes it too, by one rule: a desk with exactly one
 teammate and no lead makes that one lead, after `persona.create` and
-`mobile.persona_create`, after `persona.delete`, and when the desk opens. So
+`mobile.persona_create`, after the person approves a lead's `add_teammate`
+card, after `persona.delete`, and when the desk opens. So
 a desk's first teammate leads, and a desk from before the lead with one
 teammate opens with that one leading. Deleting the lead clears it; with two
 or more left nobody is picked. A stored id that names someone no longer on
 the team reads as no lead. The roster carries it as `lead` on that
 teammate's row.
+
+The lead's own session is the one teammate offered `add_teammate`. It
+raises an ordinary `human_action` card (`question: true`, action id
+`new-teammate:<uuid>`) and nothing more; `human.answer` with `done` on that
+card writes the teammate the card showed, the same record `persona.create`
+writes for a draft naming only a name and goal, and `declined` writes
+nothing. No command or field was added for it.
 
 `settings.update` writes one event per key. JSON `null` is a tombstone
 and puts that key's default back. The result is the room's settings after
@@ -456,8 +465,8 @@ Only changing whether a computer is enabled reattaches the teammate; limit,
 image and mount edits apply on the next container creation, not a restart of
 an existing container. Secret-grant edits are handed to a running computer.
 
-`capabilities.options` feeds Settings > Providers > Use for and Settings >
-Budgets, and reads the same connections `images.status` and `voice.status`
+`capabilities.options` feeds Settings > Providers > Use for and Calls, and
+Settings > Budgets, and reads the same connections `images.status` and `voice.status`
 resolve from. Its `spending` is `CapabilitySpending`
 `{budgets: SpendingBudget[], unavailable?}`: always the `chat`, `voice` and
 `images` budgets in that order, each
@@ -471,7 +480,13 @@ images from the image tally (`spending.json`);
 `unavailable` is set when either cannot be read. The `stt` and `tts` options are every speech model each
 connected provider offers, as the provider lists them (cached for a day; the
 provider's default when it cannot be asked), with voices on each speaking
-model and the default model first; see `docs/voice.md`. The command may wait on
+model and the default model first, and each provider says whether it runs on
+the desk's own machine (`onDevice`) and what it costs as the voice ledger
+counts it (`cost`: `free`, or a price). `live` is the live models calls can
+run on, `{front, credential, modelId, name, providerName, voices}`, one per
+connected login or key that runs each, absent when none is; `deviceName` is
+what Settings calls the desk's machine, `this Mac` on macOS, else `this
+computer`; see `docs/voice.md`. The command may wait on
 those lists for up to five seconds; starting a call does not. Voice reads
 `settings.spending` when the owner has set it. A room that never set it but
 kept an early version's `settings.voice.dayUsd` and `monthUsd` has those as
@@ -591,6 +606,24 @@ truth, and the live switch is a courtesy to the turn already running. A
 Hotline Agent id the desk's `models.list` does not name is refused; an ACP
 teammate accepts any non-empty id, and the harness validates when live.
 
+The effort moves with the model, chosen by the core so every client lands
+the same way. For a new model with levels, in order: the teammate's own
+last effort for it (`effortByModel` on the persona); else the desk's last
+for it from any teammate (the `effortByModel` setting); else the current
+effort, when the new model offers it; else the highest level the new model
+offers that is not above the current one, placed by the current model's own
+order of levels or, failing that, by low < medium < high < xhigh < max <
+ultra, never a step up; else the new model's default. Auto (an agent's
+level named `default`) carries over only to a model that offers it and is
+never ranked, so a model without it lands on its default. The landed level
+is written as `effortId` with the model; on a live session the model is set
+and then the effort, unless the session already reports it. A harness model
+whose levels the desk does not know is placed once its session reports
+them; at rest it keeps the teammate's `effortId`. A model without levels
+changes nothing. Both memories are keyed `backend/model` (`claude-acp/opus`),
+and each level chosen, by `session.set_config` or by a switch, is written to
+both.
+
 `session.set_config` is the same shape for a setting that is not the
 model or the mode. For a Hotline Agent teammate with `configId` `"effort"`,
 it writes `effortId` (or `null` when `value` is empty) first and
@@ -610,8 +643,11 @@ nothing sent. The stored `effortId` always wins over the default, and a
 model switch to one that does not list the stored level falls back to the
 new model's default.
 
-`effortId` on the persona is the stored effort, optional like `modeId`.
-An ACP teammate does not store one: the harness owns its config ids.
+`effortId` on the persona is the stored effort, optional like `modeId`,
+for Hotline Agent and for a harness's effort picker alike; a harness's other
+settings are `configChoices`, by its own config ids. `effortByModel` on the
+persona and the room setting of the same name map `backend/model` to the
+last level chosen for that model, the teammate's own and the desk's.
 
 `models.catalog` lists a provider's discovered models when available, with
 manual additions and bundled metadata matched by exact provider/model ID.
@@ -623,7 +659,9 @@ metadata. Unknown optional limits and capabilities are omitted. Each row's `enab
 saved filter. An unwired provider is an error.
 
 `credential.refresh_models` uses the active connection and Rig's native
-listing client, then answers with `models.catalog`. An absent connection or
+listing client (Hotline's own reader for OpenRouter, Ollama, xAI and
+ChatGPT), keeps only the models whose kind is chat, then answers with
+`models.catalog`. An absent connection or
 unsupported discovery method is an error. Failed discovery preserves the
 last successful list; manual IDs remain separate. Refresh never updates
 selected models or enabled-model filters. `providers.list` exposes
@@ -1474,7 +1512,7 @@ No extra speech credential is created.
 | `voice.audio` | `{callId,seq,index,data,final}` | void; negotiated mono PCM16 at 16 kHz |
 | `voice.utterance` | `{callId,seq,mimeType,data,durationMs}` | void |
 | `voice.interrupt` | `{callId}` | void |
-| `voice.input_state` | `{callId, speaking}`; Legacy capture onset/drop, before a finalized utterance | void |
+| `voice.input_state` | `{callId, speaking}`; Turn by turn capture onset/drop, before a finalized utterance | void |
 | `voice.front_audio` | `{callId,seq,data}` | void; front calls only, PCM16 mono at the negotiated `inputRate`; see [voice-calls.md](voice-calls.md) |
 | `voice.front_barge` | `{callId,playedMs}` | void; front calls only |
 | `voice.hold` | `{callId,hold}` | void |
