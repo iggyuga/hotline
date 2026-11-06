@@ -1,5 +1,8 @@
 import type {
+	Aside,
 	BackendChoice,
+	BrowserSnapshot,
+	BrowserView,
 	CatalogModel,
 	ChapterSummary,
 	Command,
@@ -7,20 +10,22 @@ import type {
 	ComputerReleases,
 	ComputerStatus,
 	ConfigChoice,
-	CookieImport,
+	CookieHolder,
+	CookieLend,
 	CookieOffer,
-	CookieOfferBlock,
-	CookieOfferSettings,
 	CookieOfferSites,
 	CookieSite,
+	CookieSources,
 	Credential,
 	DeskLink,
 	EffortChoices,
 	FileChunk,
 	GlobalSearchHit,
-	HostBrowser,
+	HarnessUpdate,
+	HarnessUpdates,
 	CapabilityOptions,
 	ImagesStatus,
+	InboundSource,
 	LinkPreview,
 	LoginPrompt,
 	LoginStatus,
@@ -155,7 +160,10 @@ type Results = {
 	"websearch.status": WebSearchStatus;
 	"websearch.set_enabled": WebSearchStatus;
 	"websearch.set_key": WebSearchStatus;
+	"websearch.set_url": WebSearchStatus;
 	"link.preview": LinkPreview | null;
+	/** A site's icon as a `data:` URL the desk fetched and keeps. */
+	"link.icon": string | null;
 	ping: null;
 	"capabilities.options": CapabilityOptions;
 	"credential.create": Credential;
@@ -178,6 +186,9 @@ type Results = {
 	"mcp.auth_sign_out": null;
 	"mcp.secret_set": null;
 	"backends.list": BackendChoice[];
+	"harness.updates": HarnessUpdates;
+	"harness.updates.check": HarnessUpdates;
+	"harness.update": HarnessUpdate;
 	"skills.list": SkillEntry[];
 	"skills.add": SkillEntry;
 	"skills.remove": null;
@@ -260,7 +271,6 @@ type Results = {
 	"side.answer_permission": null;
 	/** How many bubbles that receipt actually moved. */
 	"peers.mark_read": number;
-	"peers.answer_permission": null;
 	/** What this core can do for the seat; declares `threads2` when it names it. */
 	"client.hello": { capabilities: string[] };
 	/** Every kind of thread as one list: live first, then parked, then closed. */
@@ -276,29 +286,55 @@ type Results = {
 	"thread.answer": null;
 	/** Older lines of any thread than its window, oldest first. */
 	"thread.page": { events: TranscriptEvent[]; more: boolean };
+	/** What a teammate's threads told it without telling the person, newest first. */
+	"aside.list": Aside[];
+	/** The person has seen them: the row's `asidesNew` goes. */
+	"aside.seen": null;
+	/** The colleague has its nudge, and its one answer is on its way. */
+	"thread.loop_in": null;
+	/** The desk's inbound sources, oldest first. */
+	"inbound.list": InboundSource[];
+	"inbound.add": InboundSource;
+	"inbound.update": InboundSource;
+	"inbound.remove": null;
 	"computer.capacity": ComputerCapacity;
 	"computer.runtimes": RuntimeReport[];
 	"computer.releases": ComputerReleases;
 	"computer.releases.check": ComputerReleases;
 	"computer.status": ComputerStatus;
+	"browser.snapshot": BrowserSnapshot;
+	/** Taking a teammate's desk browser over from away, and handing it back: the browser then. */
+	"browser.take_over": BrowserView | null;
+	"browser.hand_back": BrowserView | null;
+	/** The person's input from away, and the page pictured after it. */
+	"browser.input": BrowserSnapshot | null;
+	"browser.step": BrowserSnapshot | null;
+	"browser.go": BrowserSnapshot | null;
+	/** Visit anyway: the certificate the last load was refused for is let through, and the page pictured once it loads. */
+	"browser.visit_anyway": BrowserSnapshot | null;
 	"computer.start": null;
 	"computer.stop": null;
 	"computer.remove": null;
 	"computer.update": null;
 	"computer.restart": null;
-	"computer.browsers.list": HostBrowser[];
-	"computer.cookies.preview": CookieSite[];
-	"computer.cookies.import": CookieSite[];
+	/** The person's cookies shared with a teammate, a row a site. */
+	"computer.cookies.lends": CookieLend[];
+	/** The sites the switched-on sources are signed into; names only. */
+	"computer.cookies.lendable": CookieOfferSites;
+	"computer.cookies.lend": CookieLend;
+	"computer.cookies.lend.set": CookieLend;
+	"computer.cookies.sources": CookieSources;
+	"computer.cookies.source.set": CookieSources;
+	"computer.cookies.holders": CookieHolder[];
+	/** The local addresses a teammate's desk browser may always open, as host:port. */
+	"browser.local.list": string[];
+	/** The list once one is taken back. */
+	"browser.local.remove": string[];
 	"computer.cookies.push": CookieSite[];
-	"computer.cookies.list": CookieImport[];
 	"computer.cookies.offers": CookieOffer[];
-	"computer.cookies.blocked": CookieOfferBlock[];
-	"computer.cookies.settings": CookieOfferSettings;
 	"computer.cookies.sites": CookieOfferSites;
-	"computer.cookies.reset": null;
 	"computer.cookies.answer": null;
 	"computer.cookies.remove": null;
-	"computer.cookies.forget": CookieImport[];
 	/** Names, kinds and what each is for; never a value. */
 	"secrets.capture.answer": null;
 	"secrets.list": SharedSecret[];
@@ -391,6 +427,17 @@ const BACKOFF_MS = [250, 500, 1_000, 2_000, 4_000, 8_000];
 export type Endpoint = { origin: string; token: string };
 
 /** One desk's connection. The window holds one per desk; see desks.ts. */
+/**
+ * A command the socket dropped under: it was sent, so the core may have run
+ * it. Told apart by type, not by its words.
+ */
+export class Dropped extends Error {
+	constructor() {
+		super("The connection to Hotline dropped.");
+		this.name = "Dropped";
+	}
+}
+
 export class Wire {
 	private socket: WebSocket | null = null;
 	private closed = false;
@@ -409,6 +456,12 @@ export class Wire {
 	 * none, and neither does an older server: null is "not said".
 	 */
 	private said: string[] | null = null;
+	/**
+	 * What the desk's answer to this socket's `client.hello` said this seat
+	 * may do (`browserDrive`, `browserVisitAnyway`). A seat is the socket's,
+	 * so a new socket starts with nothing until its own hello is answered.
+	 */
+	private granted: readonly string[] = [];
 
 	constructor(private readonly endpoint: Endpoint) {}
 
@@ -424,6 +477,7 @@ export class Wire {
 		socket.onopen = () => {
 			this.failures = 0;
 			this.said = null;
+			this.granted = [];
 			// The window reads `threads2`: links and one delta for every kind
 			// of thread. The core reads the declaration as each frame is made,
 			// so it is made, and answered, before anything subscribes.
@@ -444,10 +498,15 @@ export class Wire {
 				this.outdated = true;
 				socket.close();
 			};
-			this.command("client.hello", { capabilities: [THREADS2, "rosterOptions"] }).then(
-				(hello) => (hello?.capabilities?.includes(THREADS2) ? ready() : refused()),
-				refused,
-			);
+			this.command("client.hello", { capabilities: [THREADS2, "rosterOptions"] }).then((hello) => {
+				if (!hello?.capabilities?.includes(THREADS2)) {
+					refused();
+					return;
+				}
+				// Kept before the state says open, so whoever hears "open" reads them.
+				if (this.socket === socket) this.granted = hello.capabilities;
+				ready();
+			}, refused);
 		};
 		socket.onmessage = (message) => this.receive(message.data);
 		socket.onclose = () => this.drop();
@@ -457,6 +516,15 @@ export class Wire {
 	/** What the desk's hello on this socket said it runs, or null when it said nothing. */
 	serves(): string[] | null {
 		return this.said;
+	}
+
+	/**
+	 * Whether the desk's hello on this socket lets this seat do `name`. It
+	 * changes only as the connection does, so `onConnection` is when to ask
+	 * again.
+	 */
+	can(name: string): boolean {
+		return this.granted.includes(name);
 	}
 
 	onConnection(watcher: (state: Connection) => void): () => void {
@@ -584,7 +652,7 @@ export class Wire {
 		this.socket = null;
 		this.setState(this.outdated ? "outdated" : "closed");
 		for (const waiting of this.pending.values()) {
-			waiting.reject(new Error("The connection to Hotline dropped."));
+			waiting.reject(new Dropped());
 		}
 		this.pending.clear();
 		if (this.closed || this.retry !== null) return;

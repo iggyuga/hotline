@@ -1,4 +1,5 @@
 mod config;
+mod lifecycle;
 mod oauth_proxy;
 mod session_new;
 mod steering;
@@ -51,6 +52,7 @@ pub(super) fn persona(cwd: &str, checkpoints: Vec<SessionCheckpoint>) -> Persona
         look: None,
         title: None,
         team: None,
+        bubble: None,
         backend_id: "cursor".to_string(),
         cwd: cwd.to_string(),
         reach: None,
@@ -71,6 +73,7 @@ pub(super) fn persona(cwd: &str, checkpoints: Vec<SessionCheckpoint>) -> Persona
         web_search_policy: None,
         folders: None,
         computer: None,
+        secrets: None,
         voice: None,
         session_checkpoints: checkpoints,
         last_session_id: None,

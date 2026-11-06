@@ -177,9 +177,16 @@ pub enum Command {
     DesksUnlink { desk_id: String },
     /// Federation: a linked desk's teammates, as it publishes them. Only a
     /// linked desk's seat sends the `federation.*` commands, and they are
-    /// all it may send.
+    /// all it may send. The first one on a channel is its hello: `features`
+    /// says what of the link's traffic the sending desk takes (`asides`),
+    /// and a desk older than features sends none.
     #[serde(rename = "federation.roster")]
-    FederationRoster { teammates: Vec<LinkedTeammate> },
+    FederationRoster {
+        teammates: Vec<LinkedTeammate>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[ts(as = "Option<Vec<String>>", optional)]
+        features: Vec<String>,
+    },
     /// Federation: a message for one of this desk's teammates, or the answer
     /// to one of theirs, for the exchange queue.
     #[serde(rename = "federation.deliver")]
@@ -437,10 +444,27 @@ pub enum Command {
         #[serde(default)]
         key: Option<String>,
     },
+    /// Sets the URL of a provider the person runs themselves (SearXNG), or
+    /// clears it when `url` is absent or blank, which also switches the
+    /// provider off. An http or https URL with a host and no credentials,
+    /// query or fragment; any other provider is refused. Answers the status.
+    /// Owner or local desk only.
+    #[serde(rename = "websearch.set_url")]
+    WebsearchSetUrl {
+        provider: WebSearchProvider,
+        #[serde(default)]
+        url: Option<String>,
+    },
     /// The card for a link written in a message, read by the desk; `null`
-    /// when the page has none or is not one the desk will read.
+    /// when the page has none, is not one the desk will read, or link
+    /// previews are off.
     #[serde(rename = "link.preview")]
     LinkPreview { url: String },
+    /// A site's icon (`https://<site>/favicon.ico`), fetched once by the
+    /// desk and answered as a `data:` URL; `null` when it has none, is not
+    /// one the desk will read, or link previews are off.
+    #[serde(rename = "link.icon")]
+    LinkIcon { site: String },
     /// Nothing but proof the link is alive both ways: answered `null`. A
     /// phone that named `lean` sends one every so often, and a lean socket
     /// that has heard nothing at all for the wire's idle limit is
@@ -498,6 +522,17 @@ pub enum Command {
     /// but cannot, with the reason.
     #[serde(rename = "backends.list")]
     BackendsList {},
+    /// Where each harness this desk runs stands on updates, as last checked;
+    /// a check runs in the background when the last is six hours old.
+    #[serde(rename = "harness.updates")]
+    HarnessUpdates {},
+    /// Checks every harness now, and answers when done.
+    #[serde(rename = "harness.updates.check")]
+    HarnessUpdatesCheck {},
+    /// Updates one harness, every part of it that is behind, and answers
+    /// with where it stands after. The person's action, from Updates.
+    #[serde(rename = "harness.update")]
+    HarnessUpdate { backend_id: String },
     /// The skills catalog: the built-ins, the gateway folder's entries valid
     /// or not, and — given a teammate — the skills in its own workspace.
     #[serde(rename = "skills.list")]
@@ -608,8 +643,19 @@ pub enum Command {
         reply_to: Option<String>,
         attachments: Option<Vec<Attachment>>,
     },
+    /// Stops the main conversation's turn in flight and drops what waited
+    /// behind it. `interrupt` is the window's Interrupt (and Esc) rather than
+    /// the person's Stop: an answer the turn was giving a colleague ends with
+    /// the person having interrupted it, to be asked again if still needed,
+    /// never as their stop of it, and a first-contact card stays up. Without
+    /// it, as from the phone or an older window, it is the Stop.
     #[serde(rename = "session.cancel")]
-    SessionCancel { persona_id: String },
+    SessionCancel {
+        persona_id: String,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        interrupt: bool,
+    },
     /// Stops one command the teammate left running. The teammate is not
     /// woken by its end: the person stopped it.
     #[serde(rename = "process.stop")]
@@ -794,14 +840,6 @@ pub enum Command {
     /// or an id naming nothing, moves nothing.
     #[serde(rename = "peers.mark_read")]
     PeersMarkRead { key: String, event_ids: Vec<String> },
-    /// Answers a permission card raised in a peer thread, while the teammate
-    /// who raised it is still answering there. Owner seat only.
-    #[serde(rename = "peers.answer_permission")]
-    PeersAnswerPermission {
-        key: String,
-        request_id: String,
-        option_id: String,
-    },
     /// Every runtime this machine knows how to drive, rootless-available first.
     #[serde(rename = "computer.runtimes")]
     ComputerRuntimes {},
@@ -827,6 +865,53 @@ pub enum Command {
     /// A peek: never wakes the container.
     #[serde(rename = "computer.status")]
     ComputerStatus { persona_id: String },
+    /// The picture of a teammate's desk browser the PIP and the phone show.
+    /// With `fresh`, while the person has taken the browser over, the page
+    /// is pictured again first (at most a few times a second) instead of
+    /// answering the picture of its last move: what a seat driving it polls.
+    #[serde(rename = "browser.snapshot")]
+    BrowserSnapshot {
+        persona_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        fresh: Option<bool>,
+    },
+    /// Takes a teammate's desk browser over, as the pane's Take over does:
+    /// the teammate's moves wait until it is handed back. Answers the
+    /// `BrowserView`. Owner or local desk only.
+    #[serde(rename = "browser.take_over")]
+    BrowserTakeOver { persona_id: String },
+    /// Hands a taken browser back to the teammate, as the pane's Hand back
+    /// does. Answers the `BrowserView`. Owner or local desk only.
+    #[serde(rename = "browser.hand_back")]
+    BrowserHandBack { persona_id: String },
+    /// The person's tap, scroll, typing or key on a browser they have taken
+    /// over. Answers a fresh `BrowserSnapshot`. Owner or local desk only.
+    #[serde(rename = "browser.input")]
+    BrowserInput {
+        persona_id: String,
+        input: BrowserInput,
+    },
+    /// Back, forward or reload on a browser the person has taken over.
+    /// Answers a fresh `BrowserSnapshot`. Owner or local desk only.
+    #[serde(rename = "browser.step")]
+    BrowserStep {
+        persona_id: String,
+        step: BrowserStep,
+    },
+    /// An address the person typed, on a browser they have taken over: it
+    /// opens as one typed in the pane's bar does, a bare name as https, a
+    /// local one with no card, the desk's own ports never. Answers a fresh
+    /// `BrowserSnapshot`. Owner or local desk only.
+    #[serde(rename = "browser.go")]
+    BrowserGo { persona_id: String, url: String },
+    /// Visit anyway, on a browser the person has taken over whose last load
+    /// was refused for its certificate: that very certificate, by its hash,
+    /// is let through for this teammate, host and port until the desk
+    /// stops, and the page loads again, as the pane's Visit anyway does.
+    /// Answers a fresh `BrowserSnapshot`. Owner or local desk only; a desk
+    /// that takes it says `browserVisitAnyway` in its hello.
+    #[serde(rename = "browser.visit_anyway")]
+    BrowserVisitAnyway { persona_id: String },
     /// Brings the computer up from the teammate's pane, with the session it
     /// serves: a teammate at rest starts, and a running one whose computer was
     /// stopped is attached to it again between turns.
@@ -844,81 +929,91 @@ pub enum Command {
     /// has now, between turns if it is running. The volumes survive.
     #[serde(rename = "computer.restart")]
     ComputerRestart { persona_id: String },
-    /// The browsers on the host the operator could bring cookies from, with
-    /// their profiles. Names only; no cookie store is opened. Owner or local desk only —
-    /// this reads the desk host, never a teammate's computer, and no agent
-    /// tool can reach it.
-    #[serde(rename = "computer.browsers.list")]
-    ComputerBrowsersList {},
-    /// The sites in one host browser profile and how many cookies each has,
-    /// for the operator's picker. Domains and counts only; a value is never
-    /// read out. Owner or local desk only.
-    #[serde(rename = "computer.cookies.preview")]
-    ComputerCookiesPreview {
-        browser_id: String,
-        profile_id: String,
-    },
-    /// Copies the cookies for the ticked `domains` from a host browser into
-    /// the teammate's computer, so its browser starts signed in to them. The
-    /// operator chooses the sites; the values pass host → desk → container and
-    /// never touch the tape, the model, or a log. Owner or local desk only, and there is
-    /// no agent tool that does this — the agent can never pull cookies itself.
-    #[serde(rename = "computer.cookies.import")]
-    ComputerCookiesImport {
+    /// The person's cookies lent to this teammate, one row a site, whether
+    /// lent from its pane or on a card it raised. Metadata only. Owner or
+    /// local desk only.
+    #[serde(rename = "computer.cookies.lends")]
+    ComputerCookieLends { persona_id: String },
+    /// The sites the person is signed into across the cookie sources
+    /// switched on, with where each is from: site names only, read from the
+    /// host's browsers when Add Cookies opens and never before. Owner or
+    /// local desk only.
+    #[serde(rename = "computer.cookies.lendable")]
+    ComputerCookieLendable {},
+    /// Lends one site's cookies to the teammate's browser, its computer's or
+    /// its desk browser, from the first switched-on source signed into it.
+    /// The values go host to browser and never reach the wire, the tape or
+    /// the model. Owner or local desk only; no agent tool reaches it.
+    #[serde(rename = "computer.cookies.lend")]
+    ComputerCookieLend { persona_id: String, site: String },
+    /// A lend's options: whether it is kept fresh from its source, and when
+    /// it ends. Owner or local desk only.
+    #[serde(rename = "computer.cookies.lend.set")]
+    ComputerCookieLendSet {
         persona_id: String,
+        id: String,
+        #[serde(default)]
+        keep_fresh: Option<bool>,
+        #[serde(default)]
+        ends: Option<CookieLendEnds>,
+    },
+    /// Each browser profile on this machine Hotline could read cookies from,
+    /// and whether it is switched on; reads no cookie store. Owner or local
+    /// desk only.
+    #[serde(rename = "computer.cookies.sources")]
+    ComputerCookieSources {},
+    /// Switches one browser profile on or off as a cookie source. Off, it is
+    /// read for nothing at all. Owner or local desk only.
+    #[serde(rename = "computer.cookies.source.set")]
+    ComputerCookieSourceSet {
         browser_id: String,
         profile_id: String,
-        domains: Vec<String>,
+        on: bool,
     },
+    /// The local addresses a teammate's desk browser may always open, the
+    /// person's "Always allow" answers, as host:port. Owner or local desk
+    /// only.
+    #[serde(rename = "browser.local.list")]
+    BrowserLocalList { persona_id: String },
+    /// Takes one of those answers back: the teammate's next `navigate` to
+    /// it asks again. Owner or local desk only.
+    #[serde(rename = "browser.local.remove")]
+    BrowserLocalRemove { persona_id: String, origin: String },
+    /// Every teammate holding the person's cookies, with the sites. Owner or
+    /// local desk only.
+    #[serde(rename = "computer.cookies.holders")]
+    ComputerCookieHolders {},
     /// Selected laptop cookies, available to an owner or the local desk.
     #[serde(rename = "computer.cookies.push")]
     ComputerCookiesPush {
         persona_id: String,
         transfer: CookieTransfer,
     },
-    /// What has been brought over to this teammate's computer, by browser
-    /// and profile, with the sites: the record the pane lists. Owner or local desk only.
-    #[serde(rename = "computer.cookies.list")]
-    ComputerCookiesList { persona_id: String },
-    /// Takes brought-over cookies back out of the teammate's computer: one
-    /// site of an import when `domain` is given, the whole import when not.
-    /// The computer's browser drops them at once, and the record answers as
-    /// it stands afterwards. Starts the computer if it is stopped, the same
-    /// as the import did. Owner or local desk only.
-    #[serde(rename = "computer.cookies.forget")]
-    ComputerCookiesForget {
-        persona_id: String,
-        browser_id: String,
-        profile_id: String,
-        #[serde(default)]
-        domain: Option<String>,
-    },
     /// The secrets the operator has stored for teammates: names and when
     /// each changed, never a value. Owner or local desk only.
     /// The single owner/phone door for a live credential card.
     #[serde(rename = "secrets.capture.answer")]
     SecretsCaptureAnswer(CredentialAnswer),
-    /// Changes only a login or passkey's use policy; desk/owner only.
+    /// The person's sign-ins lent to a teammate, as metadata only.
     #[serde(rename = "computer.cookies.offers")]
     ComputerCookieOffers { persona_id: String },
-    /// The room's offer preference, readable by the phone too.
-    #[serde(rename = "computer.cookies.settings")]
-    ComputerCookieSettings {},
-    /// On-demand host-name discovery; desk and owner only, even while offers are off.
+    /// On-demand host-name discovery; desk and owner only.
     #[serde(rename = "computer.cookies.sites")]
     ComputerCookieSites {},
+    /// Answers a teammate's live cookie ask (`cookie_ask`): Use Cookies from
+    /// `source`, or the browser the card lists first; Open Browser; or Not now.
+    /// Sign In is `secrets.capture.answer` with the ask's id.
     #[serde(rename = "computer.cookies.answer")]
     ComputerCookieAnswer {
         persona_id: String,
         id: String,
         answer: CookieOfferAnswer,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        source: Option<CookieOfferSource>,
     },
     #[serde(rename = "computer.cookies.remove")]
     ComputerCookieRemove { persona_id: String, id: String },
-    #[serde(rename = "computer.cookies.blocked")]
-    ComputerCookieBlocked {},
-    #[serde(rename = "computer.cookies.reset")]
-    ComputerCookieReset { persona_id: String, site: String },
     #[serde(rename = "secrets.use.set")]
     SecretsUseSet { name: String, r#use: SecretUse },
     /// Answers one live computer use; desk, owner and phone only.
@@ -1017,15 +1112,27 @@ pub enum Command {
         attachments: Option<Vec<Attachment>>,
     },
     /// Stops the turn in flight and drops what waited behind it; the thread
-    /// stays as it was. On a pair it stops the automatic exchange.
+    /// stays as it was. On a pair it stops the automatic exchange. Without
+    /// `interrupt` it is the person's Stop, which ends a colleague's handoff
+    /// or answer the turn was working on. `interrupt` is the window's
+    /// Interrupt (and Esc): in a work thread it only cuts the turn, what
+    /// waited behind it is heard next, and the work the turn was doing goes
+    /// on in the next one; in the main conversation it is `session.cancel`'s.
+    /// Elsewhere it changes nothing.
     #[serde(rename = "thread.cancel")]
-    ThreadCancel { thread: ThreadId },
+    ThreadCancel {
+        thread: ThreadId,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        interrupt: bool,
+    },
     /// Lets go of a work thread's agent and keeps the thread open: saying
     /// something in it brings one back.
     #[serde(rename = "thread.park")]
     ThreadPark { thread: ThreadId },
     /// Ends a work thread: its agent is stopped and its transcript is kept,
-    /// read-only until it is continued.
+    /// read-only until it is continued. The person ending one a teammate
+    /// handed over releases the handoff, and its opener is left a note aside.
     #[serde(rename = "thread.close")]
     ThreadClose { thread: ThreadId },
     /// Brings a parked or closed work thread back, as a `ThreadSummary`. On a
@@ -1050,6 +1157,44 @@ pub enum Command {
         limit: Option<i64>,
         through: Option<String>,
     },
+    /// The asides a teammate has been left, newest first, heard or not, as
+    /// `Aside`s: what other threads told it without telling the person.
+    #[serde(rename = "aside.list")]
+    AsideList { persona_id: String },
+    /// The person has read the teammate's asides: each not yet seen is marked
+    /// seen, which the roster row's `asidesNew` counts. The teammate's
+    /// hearing of them is its own and does not change.
+    #[serde(rename = "aside.seen")]
+    AsideSeen { persona_id: String },
+    /// Loops a colleague into a work thread: it is left a nudge aside from
+    /// the thread, and may answer once there, under its own name.
+    #[serde(rename = "thread.loop_in")]
+    ThreadLoopIn {
+        thread: ThreadId,
+        persona_id: String,
+    },
+    /// The desk's inbound sources, oldest first, as `InboundSource`s.
+    #[serde(rename = "inbound.list")]
+    InboundList {},
+    /// The person adds an inbound source: who it may aside, how loudly, with
+    /// files or not, how often, and the stored secret a transport will use,
+    /// by name. Answers the new `InboundSource`. The owner's alone.
+    #[serde(rename = "inbound.add")]
+    InboundAdd { draft: InboundDraft },
+    /// Changes what is given of a source. Unmuting it releases its brake. A
+    /// phone may only mute and unmute. Answers the `InboundSource`.
+    #[serde(rename = "inbound.update")]
+    InboundUpdate {
+        id: String,
+        muted: Option<bool>,
+        teammates: Option<Vec<String>>,
+        max_level: Option<AsideLevel>,
+        files_allowed: Option<bool>,
+        rate: Option<u32>,
+    },
+    /// Removes a source: it delivers nothing more. What it delivered stays.
+    #[serde(rename = "inbound.remove")]
+    InboundRemove { id: String },
 }
 
 /// With `default`, absence is None; a present null is Some(None).

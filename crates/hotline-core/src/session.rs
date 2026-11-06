@@ -32,6 +32,7 @@
 //! work before a live session is rebuilt.
 
 mod agent;
+mod asides;
 mod asking;
 pub(crate) mod avatar;
 mod call_cards;
@@ -42,7 +43,11 @@ mod dm;
 mod driver_info;
 pub(crate) mod exchanges;
 pub(crate) mod files;
+pub(crate) mod files_between;
 pub(crate) mod generate;
+mod harness_updates;
+mod inbound;
+mod index;
 mod job_thread;
 pub(crate) mod jobs;
 pub(crate) use hotline_room::tool_ledger as ledger;
@@ -58,6 +63,7 @@ mod person_name;
 mod plan;
 mod post;
 mod preamble;
+pub(crate) use asides::{ASIDE_CHARS, Leaving};
 pub(crate) use post::{POST_CHARS, Post, SUBAGENT};
 pub(crate) use preamble::preamble;
 
@@ -74,9 +80,10 @@ pub(crate) fn events_of_updates(
         .collect()
 }
 pub(crate) mod capture;
+pub(crate) mod consent;
+mod cookie_asks;
+mod cookie_lends;
 mod cookie_offers;
-#[cfg(all(test, unix))]
-pub(crate) use cookie_offers::NOT_NOW_QUIET_MS;
 mod prompt;
 pub(crate) mod runner;
 pub(crate) mod schedule;
@@ -85,13 +92,14 @@ mod secrets;
 mod sides;
 mod start;
 pub(crate) use sides::preview_line;
+pub(crate) mod browser;
+mod browser_passkeys;
 mod stopping;
 mod threads;
 mod turns;
 mod web_search;
-use asking::HumanWait;
 use chapters::sweep_idle_chapters;
-use computer::{ComputerSetup, ComputerSwap};
+use computer::ComputerLinks;
 use driver_info::follow_model_changes;
 pub use hotline_room::provider_auth::ProviderAuth;
 use prompt::{PendingTool, stamped};
@@ -106,7 +114,7 @@ use crate::computer::Computer;
 use crate::contract::ThreadId;
 use crate::contract::{
     Attachment, ChapterClose, Client, ComputerStatus, ConfigChoice, CookieSite, DeliveryCause,
-    DeliveryFrom, HostBrowser, HumanActionStatus, HumanAnswer, NoticeLevel, PasskeyRegistration,
+    DeliveryFrom, HumanActionStatus, HumanAnswer, NoticeLevel, PasskeyRegistration,
     PasskeyRegistrationState, Persona, Reach, Receipt, RuntimeReport, SessionCapabilities,
     SessionInfo, SessionState, SharedSecret, StreamDelta, TeammateToolLedger, ToolOutput,
     ToolSourceKind, ToolState, ToolStatus, TranscriptEvent,
@@ -167,8 +175,7 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// While a turn is running at the idle mark, look again after this long.
 const BUSY_RECHECK_MS: i64 = 10 * 60_000;
 
-/// How long a `request_human` card waits for the person. Tests pass a
-/// shorter deadline; the tool uses this.
+/// How long a collaboration card waits for the person before it expires.
 pub const HUMAN_DEADLINE: Duration = Duration::from_mins(10);
 
 /// How long a `request_human` card that delivers stays up unanswered before
@@ -486,6 +493,7 @@ pub fn idle_info(persona_id: &str) -> SessionInfo {
         awaiting_subagents: false,
         processes: Vec::new(),
         plan_usage: None,
+        browser: None,
     }
 }
 
@@ -507,6 +515,12 @@ struct Session {
     info: Mutex<SessionInfo>,
     /// Queued lines and the claim on the active driver share one lock.
     turns: Mutex<Turns>,
+    /// An MCP sign-in completed while this session ran, and it is rebuilt to
+    /// connect with it once its turn is over.
+    rebuild_for_sign_in: std::sync::atomic::AtomicBool,
+    /// The person's Stop or Interrupt of the turn in flight, which decides
+    /// what becomes of a colleague's question it was answering.
+    cut: Mutex<Option<exchanges::Cut>>,
     input_ready: Notify,
     /// The message the next user line answers.
     pending_reply: Mutex<Option<Mark<String>>>,
@@ -539,6 +553,12 @@ struct Session {
     /// restored from a checkpoint has nothing to write: the id is already on
     /// the record.
     pending_checkpoint: Mutex<Option<String>>,
+    /// The thread index this session's agent was last told
+    /// (`session/index.rs`). A new chapter is a new session, told it whole.
+    indexed: index::Seen,
+    /// The sites this session's agent was last told it holds the person's
+    /// cookies for (`session/cookie_lends.rs`).
+    told_cookies: Mutex<Option<Vec<String>>>,
 }
 
 /// Pacing keeps this ID on the first bubble, while narration needs the full reply.
@@ -609,6 +629,11 @@ struct Wired {
     /// The person's Retry of the turn that failed on this line: the driver
     /// runs it again rather than taking a new line.
     retry: bool,
+    /// The line only wakes the agent to hear the asides left for it, and is
+    /// skipped at the door when a turn before it has heard them.
+    wake: bool,
+    /// The colleague's question this line's turn answers.
+    request: Option<turns::RequestLine>,
 }
 
 /// The call a queued line came from, if it came from one: the thread it says
@@ -634,6 +659,8 @@ impl Wired {
             spoken: false,
             unprompted: None,
             retry: false,
+            wake: false,
+            request: None,
         }
     }
 
@@ -667,16 +694,9 @@ pub struct Room {
     /// Pictures `generate_image` posted lately, per teammate, by content and
     /// when: `send_file` of the same picture soon after is a repeat.
     drawn: Mutex<HashMap<String, Vec<files::Drawn>>>,
-    /// A computer being set up behind a session that started without it,
-    /// per teammate: downloading, ready to join once the turn ends, or
-    /// failed. Watched by `computer_status`, which can wait on it.
-    computer_setups: Mutex<HashMap<String, watch::Sender<ComputerSetup>>>,
-    /// Computers being updated behind a running session: the new release
-    /// downloads while the old computer keeps working, and the swap waits
-    /// for the turn in flight to end. Keyed by teammate.
-    /// Why a teammate's last pressed update did not land, for its pane.
-    computer_update_failures: Mutex<HashMap<String, String>>,
-    computer_swaps: Mutex<HashMap<String, ComputerSwap>>,
+    /// Where each teammate's computer set-up, update and swap stand: one
+    /// phase per teammate (see [`computer::ComputerPhase`]).
+    computer_links: ComputerLinks,
     keys: Arc<dyn ProviderKeys>,
     agents: Arc<dyn Agents>,
     /// The one writer of the search index. `None` when it could not be opened,
@@ -688,6 +708,16 @@ pub struct Room {
     capabilities: Mutex<HashMap<String, CapabilityEpoch>>,
     /// Serializes candidate publication with invalidation.
     lifecycle: Mutex<()>,
+    /// One writer at a time to `pending.json`, which is read, added to and
+    /// renamed over.
+    pending_file: Mutex<()>,
+    /// What a teammate with no session in `sessions` is doing, where that is
+    /// more than resting: a start under way (`Starting`), or one that ended
+    /// stopped, with the reason if it failed. The one answer both [`Room::info`]
+    /// and the pushed `info_changes` give for an absent session. Written only
+    /// under `lifecycle`, and read with `sessions` held, so a session joining
+    /// (which removes the record) is never seen half done.
+    resting: Mutex<HashMap<String, SessionInfo>>,
     /// One start at a time, per teammate.
     ///
     /// The wire, a schedule firing and the chapter gate all bring a teammate
@@ -722,14 +752,10 @@ pub struct Room {
     /// fire never holds this across its session start or prompt: it takes the
     /// lock only when it is ready to re-fold and append the next durable word.
     schedule_mutations: Mutex<()>,
-    /// The sessions teammates answer each other out of.
+    /// The collaboration grants, and the cards waiting to give one.
     peers: peers::Peers,
     /// The side threads that are live: second conversations with a teammate.
     sides: sides::Sides,
-    /// A `request_human` wait, by the card's action id. The tool parks on
-    /// the oneshot; the person's answer, the deadline, or a settle (session
-    /// stop, room restart) is what sends.
-    human_waits: Mutex<HashMap<String, HumanWait>>,
     voice_questions: Mutex<HashMap<String, asking::Question>>,
     /// Held while a card that delivers is read and settled, so two answers,
     /// or an answer and the expiry sweep, cannot both deliver.
@@ -739,8 +765,16 @@ pub struct Room {
     links: Arc<crate::linked::Links>,
     /// Serializes each durable exchange queue and its pair-wide brake.
     exchange_lock: Mutex<()>,
+    /// Held while asides are heard, so two turns of one teammate starting
+    /// together never both take the same one; and while an inbound source's
+    /// hour is counted and one more aside kept, or a wake counted on its
+    /// brake (`session/inbound.rs`).
+    asides_lock: Mutex<()>,
     exchange_workers: Mutex<std::collections::HashSet<String>>,
     exchange_leases: Mutex<HashMap<String, (CapabilityLease, CapabilityLease)>>,
+    /// Requests being taken up on a task of their own, by id: each may wait
+    /// on the person's first-contact card while its pair's others go on.
+    exchange_admitting: Mutex<HashSet<String>>,
     /// Who is driving each teammate's computer: one thread at a time, whichever
     /// of the teammate's threads asked first (`computer/gate.rs`).
     computer_leases: Arc<crate::computer::gate::Leases>,
@@ -749,6 +783,8 @@ pub struct Room {
     push: crate::push::Push,
     /// One container per teammate, tokens in process state.
     computers: Computer,
+    /// Where each agent harness this desk runs stands on updates.
+    harness_updates: Arc<crate::driver::acp::updates::Updates>,
     /// Where the secrets a computer is granted are read from, on their way
     /// to it. A room without one — a test's — grants none.
     vault: Option<Arc<Vault>>,
@@ -760,13 +796,9 @@ pub struct Room {
     pub(crate) cookie_candidates: Mutex<Vec<crate::computer::cookies::Candidate>>,
     #[cfg(test)]
     pub(crate) cookie_discovery_calls: Arc<std::sync::atomic::AtomicUsize>,
-    /// A host permission failure is said once per browser for this desk run,
-    /// across teammates and session restarts.
-    cookie_access_notices: Mutex<HashSet<String>>,
-    /// How many times the person has stopped each teammate. A cookie card and
-    /// its answer last until the next stop, not through a restart the desk
-    /// makes on its own (an agent switch, a policy reload).
-    stops: Mutex<HashMap<String, u64>>,
+    /// The person's cookies shared with teammates: the sources switched
+    /// off, and what the watch over the shares keeps in memory.
+    cookie_lending: cookie_lends::Lending,
     secret_uses: Mutex<HashMap<String, Arc<TokioMutex<secret_uses::UseWatch>>>>,
     captures: Mutex<HashMap<String, Arc<tokio::sync::Mutex<capture::Capture>>>>,
     /// Serializes policy changes across sockets, including the interval from
@@ -780,6 +812,22 @@ pub struct Room {
     /// How much of each harness login's plan is used, by backend id
     /// (`session/plan.rs`).
     plans: plan::Plans,
+    /// The desktop app's web views, one per teammate without a computer,
+    /// once the app installs them (`session/browser.rs`).
+    browser: std::sync::RwLock<Option<Arc<dyn crate::browser::DeskBrowser>>>,
+    /// Which local addresses each teammate's browser may load.
+    browser_gate: Arc<crate::browser::Gate>,
+    /// Guard cards waiting for the person, by request id.
+    browser_waits: Mutex<HashMap<String, browser::BrowserWait>>,
+    /// Each teammate's desk browser as the PIP shows it, and its snapshot.
+    browser_views: Mutex<HashMap<String, browser::Viewed>>,
+    /// Until when an ask-me key may fill on a site without asking again,
+    /// by teammate, key and site.
+    browser_key_allows: Mutex<HashMap<(String, String, String), i64>>,
+    /// A page's request to make a passkey in a teammate's desk browser,
+    /// waiting for the person's answer on its card, by teammate
+    /// (`session/browser_passkeys.rs`).
+    browser_passkey_asks: Mutex<HashMap<String, tokio::sync::oneshot::Sender<bool>>>,
 }
 
 impl Room {
@@ -800,6 +848,31 @@ impl Room {
             acp_start: acp::StartBounds::default(),
         });
         Self::with_agents(log, keys, agents)
+    }
+
+    /// [`Room::new`] with a vault of the test's own, for secrets a teammate
+    /// uses without a computer: its desk browser.
+    #[cfg(test)]
+    pub(crate) fn new_with_vault(
+        log: Log,
+        keys: Arc<dyn ProviderKeys>,
+        vault: Arc<Vault>,
+    ) -> Arc<Self> {
+        let agents = Arc::new(DeskAgents {
+            keys: keys.clone(),
+            root: log.root().to_path_buf(),
+            log: log.clone(),
+            mcp_vault: None,
+            acp_start: acp::StartBounds::default(),
+        });
+        let nowhere = log.root().join("no-runtime");
+        Self::with_agents_computers_and_vault(
+            log,
+            keys,
+            agents,
+            Computer::with_path(nowhere.as_os_str()),
+            Some(vault),
+        )
     }
 
     /// The production room passes its protected vault to both drivers. Tests
@@ -874,10 +947,10 @@ impl Room {
             sessions: Mutex::new(HashMap::new()),
             capabilities: Mutex::new(HashMap::new()),
             lifecycle: Mutex::new(()),
+            pending_file: Mutex::new(()),
+            resting: Mutex::new(HashMap::new()),
             starts: Mutex::new(HashMap::new()),
-            computer_setups: Mutex::new(HashMap::new()),
-            computer_swaps: Mutex::new(HashMap::new()),
-            computer_update_failures: Mutex::new(HashMap::new()),
+            computer_links: ComputerLinks::default(),
             info_changes: broadcast::channel(BROADCAST_DEPTH).0,
             drawing: Mutex::new(HashSet::new()),
             posting: Mutex::new(HashMap::new()),
@@ -889,34 +962,42 @@ impl Room {
             schedule_mutations: Mutex::new(()),
             peers: peers::Peers::default(),
             sides: sides::Sides::default(),
-            human_waits: Mutex::new(HashMap::new()),
             voice_questions: Mutex::new(HashMap::new()),
             answering_later: Mutex::new(()),
             links: Arc::default(),
             exchange_lock: Mutex::new(()),
+            asides_lock: Mutex::new(()),
             exchange_workers: Mutex::new(HashSet::default()),
             exchange_leases: Mutex::new(HashMap::default()),
+            exchange_admitting: Mutex::new(HashSet::default()),
             computer_leases: crate::computer::gate::Leases::new(),
             push,
             computers,
+            harness_updates: Arc::default(),
             vault,
             passkey_armings: Mutex::new(HashMap::new()),
-            stops: Mutex::default(),
             secret_uses: Mutex::default(),
             #[cfg(test)]
             cookie_candidates: Mutex::default(),
             #[cfg(test)]
             cookie_discovery_calls: Arc::default(),
-            cookie_access_notices: Mutex::default(),
+            cookie_lending: cookie_lends::Lending::default(),
             captures: Mutex::new(HashMap::new()),
             policy_updates: Arc::new(TokioMutex::new(())),
             activity: Arc::new(tokio::sync::RwLock::new(())),
             closing: std::sync::atomic::AtomicBool::new(false),
             plans,
+            browser: std::sync::RwLock::new(None),
+            browser_gate: Arc::default(),
+            browser_waits: Mutex::default(),
+            browser_views: Mutex::default(),
+            browser_key_allows: Mutex::default(),
+            browser_passkey_asks: Mutex::default(),
         });
         *lock(&room.me) = Arc::downgrade(&room);
         room.settle();
         secret_uses::watch(Arc::downgrade(&room));
+        cookie_lends::start(&room);
         // What the person said that was still waiting when the last desk
         // stopped, and what came back to a job that had not heard it yet, is
         // handed on once, now that the room is up.
@@ -972,8 +1053,15 @@ impl Room {
     }
 
     /// The room-wide gate used by the wire around policy updates. A caller
-    /// holds it across invalidate, the log append, and reattach so another
-    /// socket cannot reactivate a generation between those steps.
+    /// holds it across the invalidate and the durable log append, so another
+    /// socket cannot reactivate a generation between those steps, then lets it
+    /// go before the reattach or rebuild that starts the new generation: those
+    /// take each teammate's start gate, and the one lock order is
+    /// `start_gate -> policy_update_lock` (see [`Room::in_this_chapter`], whose
+    /// chapter close takes the policy lock while holding the start gate).
+    /// [`Room::reattach_held`] runs under the start gate and takes this lock
+    /// for its own invalidate and epoch activation, so a reattach cannot start
+    /// a change another update is still half-writing.
     pub(crate) fn policy_update_lock(&self) -> Arc<TokioMutex<()>> {
         self.policy_updates.clone()
     }
@@ -1009,14 +1097,48 @@ impl Room {
     /// What the teammate's session is doing. A teammate with no session is
     /// idle, which is a state and not an absence.
     pub fn info(&self, persona_id: &str) -> SessionInfo {
-        let mut info = match lock(&self.sessions).get(persona_id) {
-            Some(session) => lock(&session.info).clone(),
-            None => idle_info(persona_id),
+        let mut info = {
+            let sessions = lock(&self.sessions);
+            match sessions.get(persona_id) {
+                Some(session) => lock(&session.info).clone(),
+                None => lock(&self.resting)
+                    .get(persona_id)
+                    .cloned()
+                    .unwrap_or_else(|| idle_info(persona_id)),
+            }
         };
         for processes in self.sides.processes(persona_id) {
             info.processes.extend(processes.listed());
         }
+        info.browser = self.browser_view(persona_id);
         info
+    }
+
+    /// Records and pushes what an absent teammate is doing. The caller holds
+    /// `lifecycle` and has seen no session for it in `sessions`.
+    pub(super) fn rest_as(&self, persona_id: &str, state: SessionState, error: Option<String>) {
+        let mut info = idle_info(persona_id);
+        info.state = state;
+        info.error = error;
+        let mut resting = lock(&self.resting);
+        if resting.get(persona_id) == Some(&info) {
+            return;
+        }
+        resting.insert(persona_id.to_string(), info.clone());
+        let _ = self.info_changes.send(info);
+    }
+
+    /// What a teammate with no session is doing, as the roster is told.
+    pub(super) fn absent_info(&self, persona_id: &str) -> SessionInfo {
+        lock(&self.resting)
+            .get(persona_id)
+            .cloned()
+            .unwrap_or_else(|| idle_info(persona_id))
+    }
+
+    /// Whether a main session exists for this teammate, whatever it is doing.
+    pub fn has_session(&self, persona_id: &str) -> bool {
+        lock(&self.sessions).contains_key(persona_id)
     }
 
     /// Whether this teammate's picture is being drawn.
@@ -1322,10 +1444,7 @@ impl Room {
             && event["from"]["kind"] == "call"
             && let Some(key) = event["from"]["thread"].as_str()
         {
-            let thread = ThreadId {
-                kind: crate::contract::ThreadKind::Call,
-                key: key.to_string(),
-            };
+            let thread = ThreadId::new(crate::contract::ThreadKind::Call, key.to_string());
             let stream = StreamId::of_thread(&thread).expect("a call has a stream");
             self.log.append(&stream, event)?;
         }
@@ -1504,11 +1623,40 @@ pub(crate) fn now_ms() -> i64 {
     Local::now().timestamp_millis()
 }
 
-/// The system's own opener, so the link lands in whatever browser the
-/// person made their default.
-async fn open_in_browser(link: &str) -> Result<(), String> {
+/// Opens a link in the person's browser on this computer: their default,
+/// by the system's own opener, or the one they named, found among the apps
+/// this computer has that open web links (macOS). Answers what it opened.
+async fn open_in_browser(link: &str, named: Option<&str>) -> Result<String, String> {
+    let named = named.map(str::trim).filter(|name| !name.is_empty());
+    // Asked once: the same list names the app it opened.
     #[cfg(target_os = "macos")]
-    let mut command = tokio::process::Command::new("open");
+    let mut installed = WebBrowsers::default();
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = tokio::process::Command::new("open");
+        if let Some(name) = named {
+            installed = web_browsers().await;
+            let app = pick_browser(name, &installed.all).ok_or_else(|| {
+                let names: Vec<&str> = installed.all.iter().map(|app| browser_name(app)).collect();
+                if names.is_empty() {
+                    format!("No browser called {name} was found on this computer. Open it in their default browser instead, or ask which one.")
+                } else {
+                    format!(
+                        "No browser called {name} is on this computer. It has: {}. Ask which one, or open it in their default.",
+                        names.join(", ")
+                    )
+                }
+            })?;
+            command.arg("-a").arg(app);
+        }
+        command
+    };
+    #[cfg(not(target_os = "macos"))]
+    if let Some(name) = named {
+        return Err(format!(
+            "Only the person's default browser can be chosen on this computer, not {name}. Call open_link again without `browser`, or give them the link."
+        ));
+    }
     #[cfg(target_os = "windows")]
     let mut command = {
         // Not `cmd /c start`: cmd would read a link's `&` as its own.
@@ -1529,10 +1677,119 @@ async fn open_in_browser(link: &str) -> Result<(), String> {
         .await
         .map_err(|_| "The browser did not answer in time.".to_string())?
         .map_err(|_| "This computer has no way to open a browser.".to_string())?;
-    if status.success() {
-        Ok(())
-    } else {
-        Err("This computer could not open its browser.".into())
+    if !status.success() {
+        return Err("This computer could not open its browser.".into());
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(name) = named {
+        let app = pick_browser(name, &installed.all).map_or(name, |app| browser_name(app));
+        return Ok(format!(
+            "Opened in the person's browser on this computer: {app}."
+        ));
+    }
+    Ok("Opened in the person's browser on this computer, their default.".into())
+}
+
+/// The apps this computer has that open web links, and which is the default,
+/// as Launch Services says; empty when it cannot be asked.
+#[cfg(target_os = "macos")]
+#[derive(Default)]
+struct WebBrowsers {
+    all: Vec<String>,
+}
+
+#[cfg(target_os = "macos")]
+async fn web_browsers() -> WebBrowsers {
+    const ASK: &str = "ObjC.import('AppKit'); const u = $.NSURL.URLWithString('https://example.com'); const all = $.NSWorkspace.sharedWorkspace.URLsForApplicationsToOpenURL(u); const out = []; for (let i = 0; i < all.count; i++) out.push(all.objectAtIndex(i).path.js); JSON.stringify(out)";
+    let asked = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::process::Command::new("osascript")
+            .args(["-l", "JavaScript", "-e", ASK])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await;
+    let Ok(Ok(output)) = asked else {
+        return WebBrowsers::default();
+    };
+    let all: Vec<String> = serde_json::from_slice(output.stdout.trim_ascii()).unwrap_or_default();
+    WebBrowsers { all }
+}
+
+/// An app's name as the person says it: `Brave Browser` for
+/// `/Applications/Brave Browser.app`.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only macOS names its browsers by app")
+)]
+fn browser_name(app: &str) -> &str {
+    let file = app.trim_end_matches('/').rsplit('/').next().unwrap_or(app);
+    file.strip_suffix(".app").unwrap_or(file)
+}
+
+/// The installed browser the person meant by `name`: the one whose name it
+/// is, else the shortest whose name holds it ("brave" is Brave Browser,
+/// "chrome" Google Chrome), so a Beta or Nightly beside it is never picked
+/// over the browser itself.
+#[cfg_attr(
+    not(target_os = "macos"),
+    allow(dead_code, reason = "only macOS names its browsers by app")
+)]
+fn pick_browser<'a>(name: &str, installed: &'a [String]) -> Option<&'a str> {
+    let plain = |words: &str| {
+        words
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .collect::<String>()
+            .to_lowercase()
+    };
+    let asked = plain(name);
+    if asked.is_empty() {
+        return None;
+    }
+    let named = |app: &&String| plain(browser_name(app));
+    installed
+        .iter()
+        .find(|app| named(app) == asked)
+        .or_else(|| {
+            installed
+                .iter()
+                .filter(|app| named(app).contains(&asked))
+                .min_by_key(|app| named(app).len())
+        })
+        .map(String::as_str)
+}
+
+#[cfg(test)]
+mod browser_pick_tests {
+    use super::{browser_name, pick_browser};
+
+    fn installed() -> Vec<String> {
+        [
+            "/Applications/Safari.app",
+            "/Applications/Brave Browser.app",
+            "/Applications/Brave Browser Beta.app",
+            "/Applications/Google Chrome.app",
+            "/Applications/Firefox.app",
+            "/Applications/Microsoft Edge.app",
+        ]
+        .map(String::from)
+        .to_vec()
+    }
+
+    #[test]
+    fn a_browser_is_found_by_the_name_the_person_says() {
+        let installed = installed();
+        let picked = |name| pick_browser(name, &installed).map(browser_name);
+        assert_eq!(picked("Brave"), Some("Brave Browser"));
+        assert_eq!(picked("brave browser"), Some("Brave Browser"));
+        assert_eq!(picked("Brave Browser Beta"), Some("Brave Browser Beta"));
+        assert_eq!(picked("chrome"), Some("Google Chrome"));
+        assert_eq!(picked("Edge"), Some("Microsoft Edge"));
+        assert_eq!(picked("safari"), Some("Safari"));
+        assert_eq!(picked("Arc"), None);
+        assert_eq!(picked("  "), None);
     }
 }
 

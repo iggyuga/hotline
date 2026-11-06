@@ -8,6 +8,291 @@ versions follow [Semantic Versioning](https://semver.org/). A tag
 
 ## [Unreleased]
 
+## [0.48.2] - 2026-11-06
+
+### Added
+
+- A server's teammates without a computer get a web browser, as on the
+  desktop, and your phone is its screen: Take control, tap, type, and Give it
+  back. It is opt-in: install with `--browser`, which adds WebKitGTK and Xvfb
+  (about 500 MB), on x86_64 and ARM. Without them the server runs as before.
+- A desktop linked to a server opens a server teammate's browser in a viewer
+  of its own, from the corner picture or a sign-in ask's Open Browser: the
+  page shown large with the browser's own bar, where you take control, tap,
+  scroll, type, go back, forward or reload, open an address, and give it
+  back. Only a desktop paired as the owner can drive it; others watch.
+- Visit anyway works from away: past a certificate a teammate's browser
+  refused, a phone or linked desktop paired as the owner can choose Visit
+  anyway once it has taken control, as at the desk. The phone's button
+  comes in its next release.
+
+### Changed
+
+- On a server, a teammate's sign-in ask offers Sign In and Open Browser, not
+  Use Cookies, and Settings has no Cookie Sources: a server shares no
+  cookies.
+- A server's browser helper is about an eighth of its old size (5 MB, from
+  37 MB) and no longer prints a CPU warning as it starts on ARM.
+- A server's browser that keeps crashing waits before starting again, from
+  a second up to a minute, and the teammate is told how long, instead of
+  starting it again at every page.
+- A server's log keeps the browser's own lines and real errors, without
+  GTK's and WebKit's routine warnings.
+- On a server, a refused certificate's warning says to take control from
+  your phone or a linked desktop, and a teammate that hits a file upload is
+  told the server's browser uploads no files.
+
+## [0.48.1] - 2026-11-05
+
+### Added
+
+- Your phone can take over a teammate's desk browser, as it can its
+  computer: Take control, then tap, scroll, type, press keys, go back,
+  forward or reload, or open an address, and Give it back. The teammate
+  waits while you have it, as it does when you take over at the desk, and
+  the picture keeps up while you drive. Only a phone paired as the owner
+  can.
+
+### Changed
+
+- A teammate's bubble colour is a little brighter in the dark palette, closer
+  to how the phone draws it.
+
+## [0.48.0] - 2026-11-05
+
+### Added
+
+- Cookies in a teammate's Secrets: Add Cookies lists the sites you are
+  signed into across your browsers, read only when you open it, and a press
+  shares that site's cookies with the teammate's browser, its desk browser or
+  its computer alike. Each shared site is a row (From Brave); open it for
+  Keep fresh, which copies the site again when your browser's cookies change,
+  Ends (1 day or Never), and Remove. The teammate is told which sites it holds
+  cookies for at the start of its next turn, never the cookies themselves.
+- Settings › Secrets › Cookie Sources: each browser and profile on this
+  computer with a switch. One switched off is never read, for anything. In
+  Use lists every teammate holding your cookies and opens its pane.
+- A teammate with no computer has a browser of its own on the desk (macOS
+  14 and later, Linux and Windows): it opens a page, reads it as text or links, and takes a
+  screenshot, in a hidden window, without a container or MCP server. A page on this computer
+  or the local network opens only after you allow that address and port for
+  that teammate (Allow, Always allow or Deny); Hotline's own ports never
+  open. It clicks, types, selects and presses keys as a person would, and
+  while it works a picture of the page sits in the corner of the
+  conversation: click it to watch in its own window, Take control, and Give
+  it back. A page there never gets the microphone or camera, and an upload
+  field opens a file picker only while you have control. On Windows the
+  teammate's pointer isn't drawn over the page, and its browser offers no
+  passkeys, yours in Windows Hello included.
+- A teammate asks when it needs to be signed in to a site, with its reason,
+  on one card: Use Cookies shares that site's cookies from your browser
+  (named under it, with a choice when several have it), Sign In takes a
+  username and password in the card, saved to Secrets unless you untick it,
+  and Open Browser opens its browser for you to sign in yourself. The close
+  says Not now, and it won't ask for that site again until you next write
+  to it. The same card serves the desk browser and a computer, and the
+  teammate never sees a cookie or password.
+- SearXNG in Settings › Tools › Web search: your own instance's address,
+  and a key if a gateway in front of it wants one, kept in the keychain. Off
+  until you set it up and switch it on; then every search asks it beside the
+  hosted providers.
+- Settings › General › Link previews. Off, the desk contacts no site an
+  agent linked to, and no link card, picture or site icon is drawn.
+- The desktop app for ARM Linux. Each release carries
+  `hotline_<version>_linux_aarch64` AppImage, deb and rpm builds beside the
+  x86_64 ones, the install script picks the one for your machine, and an
+  ARM install updates itself like any other.
+
+### Changed
+
+- Shared cookies follow a teammate when its computer is turned on or off:
+  out of one browser and into the other, read again from your browser, with
+  the row unchanged. Bring over browser cookies is gone from Computer; what it
+  brought over is listed as rows under Cookies, and the Computer › Browser
+  fold is gone with it (passkeys are made under Secrets).
+- The desk no longer offers your browser cookies when a teammate's browser
+  visits a site you're signed into; the teammate asks instead. The offers
+  switch, the Sites list and Never for this site are gone from Settings.
+- What a message carries sits on one sheet in its bubble, edge to edge. A
+  table's headings are labels, a column of numbers stands right and its
+  sources are site chips, each column as wide as its widest chip. Code names
+  its language and file and colours its syntax; one long line wraps in the
+  bubble. A table or code too wide or too long for the bubble is cut, as on
+  the phone: what fits, faded where it goes on (a table's head row never
+  fades), a line saying what it is ("Table · 7 rows · 8 columns", "24
+  lines"), and a click anywhere opens it. A straight-line flow is said as one
+  line of steps; only a diagram that branches is drawn, in the desk's own
+  colours, lighting a node only where its source marks one.
+- A bubble has one toolbar: react, reply and one Copy, which takes the
+  table or code under the pointer as it stands when pressed, or the message.
+  From the keyboard a table or code block takes the focus, and ⌘C copies it.
+- An object opens in the conversation's place, grown from its bubble. Its
+  band has ← back (Escape too), the teammate's face and name and when it
+  said it, the object as a fact ("Table · 7 rows × 8 columns", "Rust ·
+  src/lease.rs · 48 lines") and Copy; the sentence that introduced it is its
+  caption. A table stands at its own width with its head row held as it
+  scrolls; code is numbered there and nowhere else; a diagram opens at its
+  own size, zooms with a pinch or ⌘-scroll and pans with a drag. A picture,
+  a capture of a computer's screen and an opened file wear the same band.
+- Headings, lists and inline code read better on every bubble colour. A
+  quote has a plain edge; a GitHub `[!WARNING]` or `[!CAUTION]` alert is an
+  amber callout, and `[!NOTE]`, `[!TIP]` and `[!IMPORTANT]` read as the
+  words around them.
+- A teammate opens what it reads or works on in its own browser, its desk
+  browser or its computer's. `open_link` is for when you ask: your default
+  browser, or the one you name ("open it in Brave"), found among the apps
+  that open web links on this Mac. The desk browser tells sites it is
+  Safari (Edge on Windows), so Gmail and the like don't call it unsupported,
+  and `viewport` shows a page as a phone, a tablet or a wide screen would
+  (or at an exact size); its picture in the corner takes that shape.
+- A teammate's pane answers three questions: Computer is the machine,
+  Secrets is what it signs in with (logins, passkeys and Cookies, whichever
+  browser it has), and Permissions is what it may reach, now with Local
+  addresses: the ones you told it "Always allow", each with Remove.
+- A link's card puts the site first, then the title and two lines of what
+  the page is, with its picture beside them only when it has a real one.
+  The desk fetches that picture, and every site icon, once over https,
+  never from a local address, and keeps it; the window no longer asks the
+  site itself. A site without an icon shows none instead of its initial.
+- The transcript's lines are drawn as the 0.48 deck has them. A turn's files
+  are one block with a count, their size and Save all, a row a file whose
+  keys show on hover or focus; one picture is capped with its name and size
+  under it, several sit in a strip with a +N tile. A plan shows how far along
+  it is in segments, the steps caption is a pill with the count, the
+  failures and the time taken, and threads, subagents and calls share one
+  row. A permission names who wants to run what, with its answers at one
+  weight; Needs you shows who asks; a sign-in asks with one secure key; and
+  any settled ask folds to one line. Reactions are chips with a count,
+  yours ringed, and a chapter is a labeled pill on its rule.
+
+### Fixed
+
+- A reply's quote names who said it and no longer shows the Markdown it was
+  written in.
+- A failed turn's card leads with what the report said happened, instead of
+  "Turn failed" with the reason hidden under Details.
+- Scrolling up a long conversation no longer jumps or sticks: rows not yet
+  drawn are laid out in the background with the view held still, and older
+  lines arriving keep a scroll made while they loaded.
+- An object open from a message closes when you switch teammate or open
+  Settings, and nothing behind it takes the keyboard while it is open.
+- A run of files keeps its pictures as more files join it.
+- A SearXNG instance's redirects are followed only within the instance, so
+  its key never goes elsewhere or down to http.
+- A Claude Code subagent's run shows the prompt it was given once. The
+  adapter can send it twice, once under a stand-in id and again under its
+  call's, and the run showed both.
+- In a subagent's run beside the conversation, the pill saying what it is
+  working on stands level with the conversation's composer instead of a
+  little below it.
+
+## [0.47.0] - 2026-11-03
+
+### Added
+
+- An accent of your own: Settings › Appearance › Accent picks one of six
+  colours (Mint, Teal, Sky, Iris, Orchid, Rose) for your bubble, keys and
+  selections. It is the room's, so every window on the desk draws it; light
+  or dark stays each window's own. Mint is the default and nothing changes
+  until you pick another.
+- A teammate's bubble takes a colour of its own: a soft tint of its face's
+  hue, or grey when its face is gold. A Bubble row in its settings offers
+  Grey and the six tints to change it. Only that teammate's replies change,
+  in its chat, its calls and the answers it gives where it is looped in.
+
+### Changed
+
+- Light mode reads better on white. The small grey timings and hints meet
+  WCAG AA, fields, setting groups and the composer show their edges again,
+  a teammate's bubble sits a shade deeper, and the mint is a little deeper
+  so your bubble and accent keys stand off the page. Dark is unchanged.
+
+### Fixed
+
+- The ring on a chosen colour key sits centred around it; it was drawn a
+  touch off to one side.
+- A table in a teammate's reply lays out in readable columns. A column used
+  to shrink until its words broke a letter to a line; now a column is as
+  narrow as its longest word, a bubble with a table may take the whole
+  column, and a table wider than that scrolls across.
+
+## [0.46.0] - 2026-11-02
+
+### Added
+
+- A teammate knows its own threads. Every turn opens with a short index of
+  its other threads (what is at work, what waits on you, what ended today),
+  told whole once and then only as what moved since its last turn there, so
+  it can say what is still out without reading anything.
+- Threads tell each other things with asides, a note or a nudge heard at the
+  start of the teammate's next turn and never posted in your chat. A nudge
+  that lands mid-turn wakes the teammate when that turn ends.
+- You can talk in a thread a teammate handed to a colleague, Loop in…
+  another colleague for one answer there, and End thread. A teammate's
+  asides are listed on a Noted page.
+- A colleague's question to a busy teammate is answered by a work thread
+  seeded with what it needs, which leaves the main conversation a note of
+  what it answered.
+- A line you send into a work thread while its turn runs joins that turn,
+  when the agent takes input mid-turn, so "make it four steps" at step three
+  changes the rest instead of waiting for the turn or starting it over. A
+  colleague's follow-up to its own handoff joins the turn the same way and
+  still gets one result. When the agent can't take it, the thread says the
+  line waits for the turn to end. Words spoken on a call still wait their
+  turn.
+- Settings → Updates lists each agent harness the desk runs, one row each,
+  and says when it has an update, whether that is the CLI, its ACP adapter
+  or both. Update installs it in the app with whatever the CLI was installed
+  with (npm, Homebrew, mise or its own updater); a teammate gets the new
+  version at its next start.
+- A Claude Code teammate's background commands and subagents show at the
+  composer's corner while they run ("Background · …", "Subagent · …"), and
+  keep showing after the turn ends until they finish.
+
+### Changed
+
+- The lifecycles behind requests between teammates, threads, a teammate's
+  session, its agent, its computer, jobs, calls, the phone link and the
+  window's own sends, cards and sign-in are each one explicit state, moved
+  one way. What you see: a teammate reads as working from the moment it
+  starts, alike in the band, the composer and the transcript; a message is
+  kept per teammate and thread until it lands, and refused words come back
+  to their own field wherever you went; a card is answered once, lets go if
+  its status never moves, and an expired one stops counting as Needs you; a
+  provider sign-in that fails goes back to the method list with the reason.
+
+### Fixed
+
+- Claude Code's model list no longer narrows to the model in use after
+  subagents have run; a subagent's own picker never becomes the teammate's.
+- An agent whose saved conversation took longer than its start allows to
+  load no longer goes quiet: its replies are heard again.
+- Remote stays on after a start that fails at boot, and tries again on the
+  next one.
+- A phone's message retried after its connection dropped is sent, or said
+  sent, never answered "unknown"; one hung agent start no longer holds up
+  every phone.
+- A desk restart keeps every line waiting in the main conversation and in
+  work threads, including one a turn had taken in, and runs each once.
+- A line said into a work thread as it parks wakes it, instead of "That side
+  thread is not live".
+- A job that ends itself keeps its report, and a job's last firing is not
+  refused while it runs.
+- A call recovers when the voice detector fires and nobody speaks, a hold
+  survives a reconnect, and Reconnecting ends with the next update.
+- A teammate's computer is made once when two things wake it at once, and
+  the idle sweep leaves one a thread or job is using; a computer left
+  running by the last desk is idled.
+- Where files carried between teammates landed is written with `/` on
+  Windows too.
+- On Windows, a teammate's computer starts with a plain bind path and mounts
+  a granted folder despite its drive letter's colon, and a field that saves
+  as you leave it keeps what you typed when it leaves the screen instead
+  (#211, thanks to gt0wn).
+- `async-executor` is 1.14.1, as 1.14.0 was yanked.
+
+Thread awareness builds on Kelviny Moura's work in #203. Thank you, Kelviny.
+
 ## [0.45.0] - 2026-10-29
 
 ### Added

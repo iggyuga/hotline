@@ -6,6 +6,7 @@
 //! asked of the [`RoomHandle`], because a running agent and a vault are not
 //! things to reimplement behind a door.
 
+mod inbound;
 pub(super) mod models;
 pub(crate) mod persona;
 mod settings;
@@ -70,12 +71,16 @@ pub(crate) async fn run(
         Command::WebsearchSetEnabled { provider, enabled } => {
             settings::set_web_search_enabled(log, room, provider, enabled).await
         }
+        Command::WebsearchSetUrl { provider, url } => {
+            settings::set_web_search_url(log, room, provider, url.as_deref()).await
+        }
         Command::WebsearchSetKey { provider, key } => {
             room.websearch_set_key(provider, key.as_deref())?;
             web_search_status(log, room)
         }
         Command::Ping {} => Ok(Value::Null),
-        Command::LinkPreview { url } => Ok(json!(crate::link_preview::preview(&url).await)),
+        Command::LinkPreview { url } => Ok(json!(crate::link_preview::preview(log, &url).await)),
+        Command::LinkIcon { site } => Ok(json!(crate::link_preview::icon(log, &site).await)),
         Command::CapabilitiesOptions {} => room
             .capability_options()
             .await
@@ -328,12 +333,16 @@ pub(crate) async fn run(
         } => room.mcp_auth_callback(&login_id, &callback_url).await,
         Command::McpAuthStatus { server_id } => room.mcp_auth_status(&server_id).await,
         Command::McpAuthSignOut { server_id } => {
-            let gate = room.policy_update_lock();
-            let _held = gate.lock().await;
+            let held = room.policy_update_lock().lock_owned().await;
             room.invalidate_all()?;
             // Failed credential deletion must leave the old capabilities
             // revoked; reattaching would restore access the operator removed.
             room.mcp_auth_sign_out(&server_id).await?;
+            // The invalidate and the sign-out are done; let go of the policy
+            // lock before the reattach, which takes each teammate's start
+            // gate. The one order is `start_gate -> policy_update_lock`, so a
+            // chapter close cannot deadlock against this.
+            drop(held);
             room.reattach_all().await?;
             Ok(Value::Null)
         }
@@ -345,6 +354,12 @@ pub(crate) async fn run(
             .mcp_secret_set(&server_id, &url, &secret)
             .map(|()| Value::Null),
         Command::BackendsList {} => Ok(json!(room.backends().await)),
+        Command::HarnessUpdates {} => Ok(json!(room.harness_updates())),
+        Command::HarnessUpdatesCheck {} => Ok(json!(room.harness_updates_check().await)),
+        Command::HarnessUpdate { backend_id } => room
+            .harness_update(&backend_id)
+            .await
+            .map(|update| json!(update)),
         Command::SkillsList { persona_id } => room
             .skills(persona_id.as_deref())
             .map(|skills| json!(skills)),
@@ -415,7 +430,10 @@ pub(crate) async fn run(
             )
             .await
         }
-        Command::SessionCancel { persona_id } => threads::cancel(room, &ThreadId::dm(persona_id)),
+        Command::SessionCancel {
+            persona_id,
+            interrupt,
+        } => threads::cancel(room, &ThreadId::dm(persona_id), interrupt),
         Command::ProcessStop { persona_id, id } => {
             room.process_stop(&persona_id, &id).map(|()| Value::Null)
         }
@@ -684,7 +702,7 @@ pub(crate) async fn run(
             )
             .await
         }
-        Command::SideCancel { side_id } => threads::cancel(room, &ThreadId::side(side_id)),
+        Command::SideCancel { side_id } => threads::cancel(room, &ThreadId::side(side_id), false),
         Command::SideArchive { side_id } => threads::close(room, &ThreadId::side(side_id)),
         Command::SideContinue { side_id } => room
             .side_continue(&side_id)
@@ -712,22 +730,6 @@ pub(crate) async fn run(
         Command::PeersMarkRead { key, event_ids } => {
             Ok(json!(room.mark_peer_read(&key, &event_ids)))
         }
-        Command::PeersAnswerPermission {
-            key,
-            request_id,
-            option_id,
-        } => {
-            threads::answer(
-                log,
-                room,
-                &ThreadId::pair(key),
-                ThreadAnswer::Permission {
-                    request_id,
-                    option_id,
-                },
-            )
-            .await
-        }
 
         Command::ClientHello { .. } => {
             Err("A hello is read at the door, on the socket it names.".into())
@@ -744,7 +746,7 @@ pub(crate) async fn run(
             reply_to,
             attachments,
         } => threads::prompt(log, room, &thread, &text, reply_to, attachments).await,
-        Command::ThreadCancel { thread } => threads::cancel(room, &thread),
+        Command::ThreadCancel { thread, interrupt } => threads::cancel(room, &thread, interrupt),
         Command::ThreadPark { thread } => threads::park(room, &thread),
         Command::ThreadClose { thread } => threads::close(room, &thread),
         Command::ThreadContinue { thread } => threads::resume(log, room, &thread).await,
@@ -757,6 +759,38 @@ pub(crate) async fn run(
             limit,
             through,
         } => threads::page(log, &thread, &before, limit, through.as_deref()),
+        Command::AsideList { persona_id } => {
+            let mut asides = crate::store::asides::of(log, &persona_id);
+            asides.reverse();
+            Ok(json!(asides))
+        }
+        Command::AsideSeen { persona_id } => {
+            room.asides_seen(&persona_id)?;
+            Ok(Value::Null)
+        }
+        Command::ThreadLoopIn { thread, persona_id } => {
+            threads::loop_in(room, &thread, &persona_id).await
+        }
+        Command::InboundList {} => Ok(inbound::list(log)),
+        Command::InboundAdd { draft } => inbound::add(log, room, draft).await,
+        Command::InboundUpdate {
+            id,
+            muted,
+            teammates,
+            max_level,
+            files_allowed,
+            rate,
+        } => {
+            let patch = inbound::Patch {
+                muted,
+                teammates,
+                max_level,
+                files_allowed,
+                rate,
+            };
+            inbound::update(log, room, &id, patch).await
+        }
+        Command::InboundRemove { id } => inbound::remove(log, room, &id).await,
 
         Command::ComputerCapacity {} => Ok(json!(room.computer_capacity().await)),
         Command::ComputerRuntimes {} => Ok(json!(room.computer_runtimes().await)),
@@ -780,6 +814,53 @@ pub(crate) async fn run(
         Command::DeskLooking { looking } => {
             room.desk_looking(looking);
             Ok(Value::Null)
+        }
+        Command::BrowserSnapshot { persona_id, fresh } => {
+            living(log, &persona_id)?;
+            let snapshot = if fresh == Some(true) {
+                room.browser_snapshot_fresh(&persona_id).await
+            } else {
+                room.browser_snapshot(&persona_id)
+            };
+            snapshot
+                .map(|snapshot| json!(snapshot))
+                .ok_or_else(|| "That teammate's browser has no picture yet.".to_string())
+        }
+        Command::BrowserTakeOver { persona_id } => {
+            living(log, &persona_id)?;
+            room.browser_take(&persona_id, true)
+                .await
+                .map(|view| json!(view))
+        }
+        Command::BrowserHandBack { persona_id } => {
+            living(log, &persona_id)?;
+            room.browser_take(&persona_id, false)
+                .await
+                .map(|view| json!(view))
+        }
+        Command::BrowserInput { persona_id, input } => {
+            living(log, &persona_id)?;
+            room.browser_input(&persona_id, &input)
+                .await
+                .map(|snapshot| json!(snapshot))
+        }
+        Command::BrowserStep { persona_id, step } => {
+            living(log, &persona_id)?;
+            room.browser_step(&persona_id, step)
+                .await
+                .map(|snapshot| json!(snapshot))
+        }
+        Command::BrowserGo { persona_id, url } => {
+            living(log, &persona_id)?;
+            room.browser_go(&persona_id, &url)
+                .await
+                .map(|snapshot| json!(snapshot))
+        }
+        Command::BrowserVisitAnyway { persona_id } => {
+            living(log, &persona_id)?;
+            room.browser_visit_anyway(&persona_id)
+                .await
+                .map(|snapshot| json!(snapshot))
         }
         Command::ComputerStatus { persona_id } => {
             living(log, &persona_id)?;
@@ -813,24 +894,55 @@ pub(crate) async fn run(
                 .await
                 .map(|()| Value::Null)
         }
-        Command::ComputerBrowsersList {} => Ok(json!(room.computer_browsers().await)),
-        Command::ComputerCookiesPreview {
-            browser_id,
-            profile_id,
-        } => room
-            .computer_cookies_preview(&browser_id, &profile_id)
-            .await
-            .map(|sites| json!(sites)),
-        Command::ComputerCookiesImport {
+        Command::ComputerCookieLends { persona_id } => {
+            living(log, &persona_id)?;
+            room.cookie_lends(&persona_id)
+                .await
+                .map(|lends| json!(lends))
+        }
+        Command::ComputerCookieLendable {} => {
+            room.cookie_lendable().await.map(|sites| json!(sites))
+        }
+        Command::ComputerCookieLend { persona_id, site } => {
+            living(log, &persona_id)?;
+            room.cookie_lend(&persona_id, &site)
+                .await
+                .map(|lend| json!(lend))
+        }
+        Command::ComputerCookieLendSet {
             persona_id,
-            browser_id,
-            profile_id,
-            domains,
+            id,
+            keep_fresh,
+            ends,
         } => {
             living(log, &persona_id)?;
-            room.computer_cookies_import(&persona_id, &browser_id, &profile_id, &domains)
+            room.cookie_lend_set(&persona_id, &id, keep_fresh, ends)
                 .await
-                .map(|sites| json!(sites))
+                .map(|lend| json!(lend))
+        }
+        Command::ComputerCookieSources {} => {
+            room.cookie_sources().await.map(|sources| json!(sources))
+        }
+        Command::ComputerCookieSourceSet {
+            browser_id,
+            profile_id,
+            on,
+        } => room
+            .cookie_source_set(&browser_id, &profile_id, on)
+            .await
+            .map(|sources| json!(sources)),
+        Command::BrowserLocalList { persona_id } => room
+            .browser_local_list(&persona_id)
+            .await
+            .map(|origins| json!(origins)),
+        Command::BrowserLocalRemove { persona_id, origin } => {
+            room.browser_local_remove(&persona_id, &origin).await?;
+            room.browser_local_list(&persona_id)
+                .await
+                .map(|origins| json!(origins))
+        }
+        Command::ComputerCookieHolders {} => {
+            room.cookie_holders().await.map(|holders| json!(holders))
         }
         Command::ComputerCookiesPush {
             persona_id,
@@ -839,21 +951,6 @@ pub(crate) async fn run(
             .computer_cookies_push(&persona_id, transfer)
             .await
             .map(|sites| json!(sites)),
-        Command::ComputerCookiesList { persona_id } => room
-            .computer_cookies_list(&persona_id)
-            .await
-            .map(|imports| json!(imports)),
-        Command::ComputerCookiesForget {
-            persona_id,
-            browser_id,
-            profile_id,
-            domain,
-        } => {
-            living(log, &persona_id)?;
-            room.computer_cookies_forget(&persona_id, &browser_id, &profile_id, domain.as_deref())
-                .await
-                .map(|imports| json!(imports))
-        }
         Command::SecretsCaptureAnswer(answer) => room
             .secrets_capture_answer(answer)
             .await
@@ -866,21 +963,16 @@ pub(crate) async fn run(
             living(log, &persona_id)?;
             Ok(json!(room.computer_cookie_offers(&persona_id).await))
         }
-        Command::ComputerCookieBlocked {} => Ok(json!(room.computer_cookie_blocked().await)),
-        Command::ComputerCookieSettings {} => Ok(json!(crate::room::cookie_offer_settings(log)?)),
         Command::ComputerCookieSites {} => {
             room.computer_cookie_sites().await.map(|sites| json!(sites))
         }
-        Command::ComputerCookieReset { persona_id, site } => room
-            .computer_cookie_reset(&persona_id, &site)
-            .await
-            .map(|()| Value::Null),
         Command::ComputerCookieAnswer {
             persona_id,
             id,
             answer,
+            source,
         } => room
-            .computer_cookie_answer(&persona_id, &id, answer)
+            .computer_cookie_answer(&persona_id, &id, answer, source)
             .await
             .map(|()| Value::Null),
         Command::ComputerCookieRemove { persona_id, id } => room

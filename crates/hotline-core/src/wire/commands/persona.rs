@@ -8,6 +8,7 @@ use crate::contract::{
 };
 use crate::driver::HOTLINE_BACKEND_ID;
 use crate::log::Log;
+use crate::session::consent;
 use crate::wire::RoomHandle;
 use crate::{paths, room};
 use serde_json::{Map, Value, json};
@@ -83,6 +84,7 @@ pub(crate) fn drafted_persona(
         look: None,
         title: None,
         team: given(draft.team),
+        bubble: None,
         backend_id,
         cwd,
         // The workspace is the wall unless the draft asked for the machine,
@@ -106,6 +108,7 @@ pub(crate) fn drafted_persona(
         allowed_senders: Vec::new(),
         web_search_policy: None,
         computer: draft.computer,
+        secrets: None,
         voice: None,
         session_checkpoints: Vec::new(),
         last_session_id: None,
@@ -276,8 +279,7 @@ pub(super) async fn mobile_persona_computer(
     if enabled.is_none() && memory.is_none() && cpus.is_none() {
         return Err("Nothing to change: name enabled, memory or CPUs.".into());
     }
-    let gate = room.policy_update_lock();
-    let _held = gate.lock().await;
+    let held = room.policy_update_lock().lock_owned().await;
     let persona = living(log, id)?;
     // Enabling, disabling and clearing a CPU limit do not need a probe.
     if memory.is_some() || cpus.flatten().is_some() {
@@ -296,7 +298,6 @@ pub(super) async fn mobile_persona_computer(
         cpus: None,
         pids: None,
         mounts: None,
-        secrets: None,
     });
     if let Some(enabled) = enabled {
         computer.enabled = enabled;
@@ -307,7 +308,7 @@ pub(super) async fn mobile_persona_computer(
     if let Some(cpus) = cpus {
         computer.cpus = cpus;
     }
-    apply_persona_update_locked(log, room, id, &json!({ "computer": computer })).await
+    apply_persona_update_locked(log, room, id, &json!({ "computer": computer }), held).await
 }
 
 fn validate_computer_cpus(cpus: f64, capacity: u32) -> Result<(), String> {
@@ -416,22 +417,28 @@ pub(super) async fn apply_persona_update(
     id: &str,
     patch: &Value,
 ) -> Result<Value, String> {
-    let gate = room.policy_update_lock();
-    let _held = gate.lock().await;
-    apply_persona_update_locked(log, room, id, patch).await
+    let held = room.policy_update_lock().lock_owned().await;
+    apply_persona_update_locked(log, room, id, patch, held).await
 }
 
-/// The caller holds `policy_update_lock` for read/merge/write and effects.
+/// The caller hands over its held `policy_update_lock` guard. The read, merge
+/// and write run under it (the invalidate and the durable append), and then
+/// it is dropped before the reattach or computer rebuild, which take the start
+/// gate. The one lock order is `start_gate -> policy_update_lock`, so those
+/// effects run with the policy lock let go: a chapter close takes the two in
+/// that order and would deadlock against this otherwise.
 async fn apply_persona_update_locked(
     log: &Log,
     room: &Arc<dyn RoomHandle>,
     id: &str,
     patch: &Value,
+    held: tokio::sync::OwnedMutexGuard<()>,
 ) -> Result<Value, String> {
     let (updated, reattaches) = update_persona(log, room, id, patch)?;
+    drop(held);
     if reattaches {
         room.reattach(id).await?;
-    } else if patch.get("computer").is_some() {
+    } else if patch.get("computer").is_some() || patch.get("secrets").is_some() {
         room.computer_settings_changed(id).await;
     }
     Ok(updated)
@@ -450,14 +457,34 @@ pub(super) fn update_persona(
     if patch.get("avatar").is_some_and(|avatar| !avatar.is_null()) {
         return Err("A picture can only be cleared here, with `avatar: null`.".into());
     }
+    if let Some(bubble) = patch.get("bubble").filter(|bubble| !bubble.is_null())
+        && !bubble
+            .as_str()
+            .is_some_and(|name| name == "grey" || hotline_contract::BUBBLES.contains(&name))
+    {
+        return Err(format!(
+            "A bubble is its face's own (null), grey or one of {}.",
+            hotline_contract::BUBBLES.join(", ")
+        ));
+    }
+    let mut changes = patch
+        .as_object()
+        .ok_or("A patch is an object of fields to change.")?
+        .clone();
+    // A client from before secrets were the teammate's own ticks them on
+    // the computer; that tick is the teammate's grant.
+    if let Some(names) = changes
+        .get_mut("computer")
+        .and_then(Value::as_object_mut)
+        .and_then(|computer| computer.remove("secrets"))
+    {
+        changes.entry("secrets").or_insert(names);
+    }
     let mut record = json!(previous);
     let fields = record
         .as_object_mut()
         .expect("a teammate serializes as an object");
-    for (key, value) in patch
-        .as_object()
-        .ok_or("A patch is an object of fields to change.")?
-    {
+    for (key, value) in &changes {
         fields.insert(key.clone(), value.clone());
     }
     fields.insert("id".into(), Value::from(id));
@@ -474,6 +501,12 @@ pub(super) fn update_persona(
     if reattaches {
         room.invalidate(id)?;
     }
+    // Reaching more than the person agreed to when they chose "Always allow"
+    // takes that consent away, with the reason for the next card.
+    let servers = super::settings::server_ids(log);
+    if let Some(why) = consent::widened(&previous, &updated, &servers, &servers) {
+        consent::clear(log, &mut updated, why)?;
+    }
     room::append_persona(log, &updated)?;
     if updated.avatar.is_none() {
         crate::session::avatar::remove_except(log.root(), id, None);
@@ -483,8 +516,8 @@ pub(super) fn update_persona(
 
 /// Whether this update restarts a live session. The computer's own
 /// settings do not, short of turning it on or off: its limits, mounts and
-/// image take effect when the container is next made, and its secrets are
-/// handed to it where it runs. A turn in flight is not cut short for them.
+/// image take effect when the container is next made, and the teammate's
+/// secrets are handed to it where it runs. A turn in flight is not cut short for them.
 fn persona_update_reattaches(patch: &Value, previous: &Persona, updated: &Persona) -> bool {
     let enabled = |persona: &Persona| {
         persona

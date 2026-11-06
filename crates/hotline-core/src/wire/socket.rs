@@ -329,6 +329,11 @@ where
 /// on nothing.
 fn lane_of(frame: &Value) -> Option<String> {
     let cmd = frame.get("cmd")?.as_str()?;
+    // A picture of a teammate's browser is a read, and a seat driving the
+    // browser polls it while a load it asked for is still waited on.
+    if cmd == "browser.snapshot" {
+        return None;
+    }
     let params = frame.get("params")?;
     let named = |field: &str| params.get(field).and_then(Value::as_str);
     if let Some(persona_id) = named("personaId") {
@@ -443,6 +448,7 @@ fn independent(frame: &Value) -> bool {
     matches!(
         read_command(frame),
         Ok(Command::LinkPreview { .. }
+            | Command::LinkIcon { .. }
             | Command::DesksLink { .. }
             | Command::DesksUnlink { .. }
             | Command::FileRead { .. }
@@ -467,12 +473,15 @@ fn independent(frame: &Value) -> bool {
             | Command::SearchAll { .. }
             | Command::ScheduleList {}
             | Command::BackendsList {}
+            | Command::HarnessUpdates {}
             | Command::ComputerRuntimes {}
             | Command::ComputerCapacity {}
+            | Command::BrowserSnapshot { .. }
             | Command::ComputerReleases {}
             | Command::ComputerReleasesCheck {}
-            | Command::ComputerBrowsersList {}
-            | Command::ComputerCookieSettings {}
+            | Command::ComputerCookieSources {}
+            | Command::ComputerCookieLendable {}
+            | Command::ComputerCookieHolders {}
             | Command::ComputerCookieSites {}
             | Command::SecretsList {}
             | Command::ThreadList { persona_id: None }
@@ -584,8 +593,12 @@ async fn command(
             );
         }
         Ok(Command::LinkPreview { url }) => {
-            let card = crate::link_preview::preview(&url).await;
+            let card = crate::link_preview::preview(log, &url).await;
             reply(sender, id, Ok(json!(card)));
+        }
+        Ok(Command::LinkIcon { site }) => {
+            let icon = crate::link_preview::icon(log, &site).await;
+            reply(sender, id, Ok(json!(icon)));
         }
         Ok(command) => {
             // `teammate.tools` answers JSON null when there is no ledger,
@@ -886,12 +899,18 @@ fn reply_to(sender: &Outbox, id: i64, result: Result<Value, String>, keep_null: 
 /// `personaAccess`, sent to the owner phone only: `mobile.persona_access`,
 /// a teammate's reach or mode and its background work.
 /// `personaComputer`, also owner-only: `mobile.persona_computer`, enabling
-/// a computer and choosing resource limits. `computer.capacity` is read-only
+/// a computer and choosing resource limits. `browserDrive`, owner-only too:
+/// taking a teammate's desk browser over, driving it and handing it back.
+/// `browserVisitAnyway`, owner-only as well: `browser.visit_anyway`, past a
+/// certificate the browser refused, on one the owner has taken over; a desk
+/// from before it has no way past one from away. `computer.capacity` is read-only
 /// and available to every phone seat. `turnRetry`: `session.retry`, trying
 /// a failed turn again, so a phone shows Try again only where it works.
 /// `agentSwitch`: `session.set_backend`, moving a teammate to another agent,
 /// and `backends.list` naming each agent's last reported models; a phone
 /// offers the agents in its picker only where the desk says this.
+/// `asides`: `aside.list` and the roster row's `asides`, what a teammate's
+/// threads told it without telling the person.
 pub(crate) const PHONE_CAPABILITIES: &[&str] = &[
     "personaCreate",
     "personaEdit",
@@ -904,6 +923,7 @@ pub(crate) const PHONE_CAPABILITIES: &[&str] = &[
     "thumbnails",
     "turnRetry",
     "agentSwitch",
+    "asides",
 ];
 
 /// The capability a client names in `client.hello` to be sent `link` events
@@ -985,8 +1005,11 @@ pub(crate) async fn federation(
         return Some(forbidden());
     }
     let result = match command {
-        Command::FederationRoster { teammates } => room
-            .federation_roster(desk_id, teammates)
+        Command::FederationRoster {
+            teammates,
+            features,
+        } => room
+            .federation_roster(desk_id, teammates, features)
             .map(|()| Value::Null),
         Command::FederationDeliver { delivery } => room.federation_deliver(desk_id, delivery).await,
         Command::FederationUnlink {} => room.unlinked(desk_id).await.map(|()| Value::Null),

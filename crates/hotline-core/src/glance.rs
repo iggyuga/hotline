@@ -95,6 +95,15 @@ pub const HOTLINE_TOOLS: &[(&str, Label)] = &[
         ),
     ),
     (
+        "ask_cookies",
+        label(
+            "ask",
+            "Asked you to sign it in",
+            "Asked you {n} times",
+            "Asking you to sign it in",
+        ),
+    ),
+    (
         "request_human",
         label("ask", "Asked you", "Asked you {n} times", "Asking you"),
     ),
@@ -180,6 +189,24 @@ pub const HOTLINE_TOOLS: &[(&str, Label)] = &[
             "Messaged a teammate",
             "Messaged teammates {n} times",
             "Messaging a teammate",
+        ),
+    ),
+    (
+        "aside",
+        label(
+            "colleague",
+            "Left a teammate an aside",
+            "Left teammates {n} asides",
+            "Leaving a teammate an aside",
+        ),
+    ),
+    (
+        "propose_inbound",
+        label(
+            "ask",
+            "Proposed an inbound source",
+            "Proposed {n} inbound sources",
+            "Proposing an inbound source",
         ),
     ),
     (

@@ -104,7 +104,6 @@ impl Seat {
                     | Command::SecretsPasskeyAnswer { .. }
                     | Command::SecretsUseAnswer { .. }
                     | Command::ComputerCookieOffers { .. }
-                    | Command::ComputerCookieSettings {}
                     | Command::ComputerCookieAnswer { .. }
                     | Command::ComputerCookieRemove { .. }
                     | Command::SecretsCaptureAnswer(..)
@@ -119,6 +118,11 @@ impl Seat {
                     | Command::ModelsEfforts { .. }
                     | Command::ComputerCapacity { .. }
                     | Command::ComputerStatus { .. }
+                    // The picture the desk's PIP shows, of a page the
+                    // teammate opened. Taking the browser over and driving
+                    // it (`browser.take_over`, `browser.input` and the
+                    // rest) is the owner's, as the desk's pane is.
+                    | Command::BrowserSnapshot { .. }
                     | Command::ComputerStart { .. }
                     | Command::ComputerStop { .. }
                     // Proof the link is alive, and a card for a link already
@@ -145,18 +149,39 @@ impl Seat {
                     | Command::SideContinue { .. }
                     | Command::SideList { .. }
                     | Command::SideAnswerPermission { .. }
+                    // What a teammate's threads told it, which the person
+                    // reads as they read its threads, and marks as read.
+                    | Command::AsideList { .. }
+                    | Command::AsideSeen { .. }
+                    // The desk's inbound sources, to read, and to mute or
+                    // unmute one: quieting a grant is the person's anywhere,
+                    // while adding one, widening it or removing it stays at
+                    // the desk.
+                    | Command::InboundList { .. }
+                    | Command::InboundUpdate {
+                        muted: Some(_),
+                        teammates: None,
+                        max_level: None,
+                        files_allowed: None,
+                        rate: None,
+                        ..
+                    }
                     )
             }
         }
     }
 
     /// What this seat's hello says it can do: the phone's list, and
-    /// `personaAccess` and `personaComputer` for the owner alone.
+    /// `personaAccess`, `personaComputer`, `browserDrive` (taking a
+    /// teammate's desk browser over and driving it) and `browserVisitAnyway`
+    /// (`browser.visit_anyway` on one taken over) for the owner alone.
     pub(super) fn capabilities(self) -> Vec<&'static str> {
         let mut capabilities = PHONE_CAPABILITIES.to_vec();
         if self == Seat::Owner {
             capabilities.push("personaAccess");
             capabilities.push("personaComputer");
+            capabilities.push("browserDrive");
+            capabilities.push("browserVisitAnyway");
         }
         capabilities
     }
@@ -228,8 +253,8 @@ fn federation_command(command: &Command) -> bool {
 /// The `thread.*` commands a companion may run, each as what it already may do
 /// with the same thing under the older name: the person speaks to a teammate
 /// from the phone through `mobile.prompt`, so `thread.prompt` is for a work
-/// thread only; a card in a pair is the owner's to answer, as
-/// `peers.answer_permission` is; a job is cancelled, and its firing stopped,
+/// thread only; a pair raises no card, so there is none there for it to
+/// answer; a job is cancelled, and its firing stopped,
 /// only where `schedule.cancel` is run; and a thread it could not subscribe to it
 /// cannot page. `thread.list` leaves out what it could not read, and pairs for
 /// the same reason `peers.list` is refused.
@@ -243,9 +268,12 @@ fn phone_thread_command(command: &Command) -> bool {
         Command::ThreadAnswer { thread, .. } => thread.kind != ThreadKind::Pair,
         // Closing a job cancels it, which `schedule.cancel` never let a
         // companion do, and stopping its firing is the same owner's call.
-        Command::ThreadClose { thread } | Command::ThreadCancel { thread } => {
+        Command::ThreadClose { thread } | Command::ThreadCancel { thread, .. } => {
             thread.kind != ThreadKind::Job
         }
+        // Looping a colleague into a work thread is the person's own grant,
+        // which the phone gives as the desk does.
+        Command::ThreadLoopIn { thread, .. } => thread.kind == ThreadKind::Side,
         Command::ThreadPage { thread, .. } => phone_may_read(thread),
         Command::ClientHello { .. }
         | Command::ThreadList { .. }

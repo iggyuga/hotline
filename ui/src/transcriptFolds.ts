@@ -1,3 +1,4 @@
+import { excerptText } from "./excerpt";
 import type { Attachment, TranscriptEvent } from "./generated/contract";
 import { bubbleId, pacedLive } from "./pacing";
 import { wholeBubbles } from "./reveal";
@@ -16,6 +17,7 @@ export type Run = { top: boolean; bottom: boolean };
 
 export function sideOf(block: Block): Side {
 	if (block.kind === "scheduled" || block.kind === "calls") return "other";
+	if (block.kind === "sent") return "them";
 	if (block.kind !== "event") return null;
 	const event = block.event;
 	if (event.kind === "user") return event.scheduled === undefined ? "me" : "other";
@@ -183,15 +185,18 @@ type DeliveryEvent = Extract<TranscriptEvent, { kind: "delivery" }>;
 /**
  * A colleague's delivery, in the colleague's voice: who, and the start of
  * what they said. The answer is what happened, so the line quotes it rather
- * than the question it answers. `null` for your own answer to a card: the
- * card already says it.
+ * than the question it answers: the answer the turn ended on when the desk
+ * says it (`answer`), since a turn often opens with what it is about to
+ * check. `null` for your own answer to a card: the card already says it.
  */
 export function deliveryLine(event: DeliveryEvent): { name: string; said: string } | null {
 	const cause = event.cause;
 	if (cause.kind === "answer") return null;
 	if (cause.kind === "peer" && cause.status === "failed")
 		return { name: cause.name, said: cause.about ? `didn't answer · ${cause.about}` : "didn't answer" };
+	if (cause.kind === "peer" && cause.answer !== undefined && cause.answer !== "") return { name: cause.name, said: cause.answer };
 	const said = plain(firstLine(withoutOpener(event.text))) || cause.about;
+	if (cause.kind === "question") return { name: cause.name, said: `asks: ${said}` };
 	if (cause.kind !== "handoff") return { name: cause.name, said };
 	// A handoff still behind the teammate's current turn says so; once taken up it is just what was handed.
 	return { name: cause.name, said: `handed you: ${said}${event.receipt === "sent" ? " · queued" : ""}` };
@@ -314,10 +319,20 @@ export function foldReactions(events: TranscriptEvent[]): { lines: Set<string>; 
 	return { lines, on };
 }
 
-/** First line of a say, or nothing — a missing or empty original is not a quote. */
+/** How much of a long message a quote reads before it is cut: more than a reply quote's one line can show. */
+const QUOTE_READS = 600;
+
+/**
+ * What a say said, as the quote over a reply shows it: its words with the
+ * Markdown it was written in resolved, never shown, cut to a line's worth;
+ * its files' names when it came without words; nothing when it is empty, as
+ * a missing or empty original is not a quote.
+ */
 export function quotedLine(event: TranscriptEvent): string | undefined {
 	if (event.kind !== "user" && event.kind !== "agent") return undefined;
-	const line = lineOf(event);
+	// An emphasis left open where the read stopped would show its marks.
+	const words = excerptText(event.text.slice(0, QUOTE_READS)).replace(/\*\*|__|`/g, "");
+	const line = words !== "" ? (words.length > 140 ? `${words.slice(0, 140)}…` : words) : lineOf({ text: "", attachments: event.attachments ?? [] });
 	return line.length > 0 ? line : undefined;
 }
 

@@ -70,7 +70,7 @@ crates/hotline-tools/src/     a teammate's workspace and shell tools; on the two
   workspace.rs               workspace tools on cap-std: the wall, granted folders, read, grep, edit
   shell.rs                   the shell command, confined: Seatbelt on macOS, bubblewrap on Linux
 crates/hotline-websearch/src/ web search for every teammate, keyless by default, ranked and cleaned; on the contract alone
-  exa.rs, parallel.rs, ...   the four providers, one file each
+  exa.rs, parallel.rs, ...   the four hosted providers and SearXNG, one file each
   clean.rs, rank.rs          error pages and chrome out, duplicates and mirrors merged
   query.rs, when.rs          what the query asked for: its language, its dates
   mock.rs                    a provider on localhost, for tests (the `test-support` feature)
@@ -86,6 +86,9 @@ crates/hotline-mcp/src/       Hotline as an MCP client; on the contract, the sup
   lib.rs                     the servers settings name, a teammate's grant, the live connections
   tool.rs                    one granted tool as Hotline Agent calls it, and its ledger row
   oauth.rs                   OAuth sign-in to an HTTP server, with what the vault keeps handed in
+crates/hotline-browser-core/src/ the desk browser as the desk and its browsers share it; on the leaves and the store
+  lib.rs                     DeskBrowser and its types, the Gate a page's loads are asked of, a teammate's web data
+  pipe.rs                    the JSON lines between `hotline serve` and its browser helper, and the helper's end
 crates/hotline-voice/src/     calls and voice engines; the room is reached through CallRoom
   call_room.rs               the core's callbacks, with temporary operations labelled by removal slice
   lib.rs, call.rs, input.rs   call ownership, lifecycle and bounded input
@@ -112,7 +115,7 @@ crates/hotline-core/src/
   computer/                  runtime detection and one container per teammate
   voice/                     the room's CallRoom implementation and the vault's engine glue
   imagegen/                  making images over whichever connected provider the owner has
-  link_preview.rs            a link's card, read from the page's head
+  link_preview.rs            a link's card, picture and site icon, each fetched once and kept
   desk.rs                    the room, vault and log behind the wire
   boot.rs                    one boot, the app's and `hotline serve`'s, that returns its errors
   wire/                      the door: seats, commands, subscriptions, the phone and relay doors
@@ -128,6 +131,7 @@ crates/hotline-core/models.json  the model catalogue: a filtered snapshot of mod
 crates/hotline-core/tests/   headless proofs driving the real core over the wire
 crates/hotline-app/          the Tauri 2 shell: plugins, the menu, the door
 crates/hotline-cli/          `hotline`: the desk with no window (`hotline serve`), and its operator commands
+crates/hotline-browser/      `hotline-browser`: the server's desk browser, Linux only, a helper `hotline serve` starts; it compiles the app's Linux browser files from crates/hotline-app, and stands on hotline-browser-core, not the core
 ui/                          the React window, built against the generated contract; ui/src/ui is the design system
 assets/                      the mark and the app tile it sits on; `make icons` renders the icon set from them
 docs/                        what is
@@ -366,8 +370,23 @@ or resume after cancellation/failure. Installation replaces application files;
 it does not migrate, reset or overwrite the data directory, vault, discovered
 models, manual model entries or conversations.
 
+Settings → Updates also lists the agent harnesses the desk runs, one row
+each (`driver/acp/updates.rs`, `harness.updates`, `harness.updates.check`,
+`harness.update`). A harness can be up to three parts: its CLI, the npm
+adapter that speaks ACP for it, and a release fetched from the ACP registry.
+The parts fold into one state, so the row says whether the harness is
+behind, not which part is. Each CLI is checked and updated the way it was
+installed, read off where its command really lives: the npm of its npm
+prefix, the `brew` of its Homebrew prefix, or its own updater (`claude
+update`, `cursor-agent update`, `opencode upgrade`). A mise shim is followed
+to the real command first. An adapter is behind when today's catalogue pins
+a newer version than the last start ran; Update puts it in npm's cache so
+the next start does not wait. A check runs when the screen opens and the last
+is six hours old, or on Check now; never from a teammate. A session keeps the version it started
+with, so a teammate gets an update at its next start.
+
 The configured targets are macOS aarch64/x86_64 app bundles, Linux x86_64
-AppImage/deb/rpm, and a Windows x86_64 per-user NSIS installer. Explicit manifest keys include the installer suffix, so a
+and aarch64 AppImage/deb/rpm, and a Windows x86_64 per-user NSIS installer. Explicit manifest keys include the installer suffix, so a
 missing deb is an error, never an AppImage fallback. Other packages and
 architectures open the release page instead. Development builds, including
 `make dev`, neither check nor install. Headless tests use Tauri's mock runtime,

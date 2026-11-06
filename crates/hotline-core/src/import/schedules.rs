@@ -117,6 +117,7 @@ fn job_from_legacy(value: &Value) -> Option<ScheduledJob> {
         created_at,
         last_post: None,
         ended_at: None,
+        final_firing: None,
     })
 }
 
@@ -149,6 +150,7 @@ mod tests {
             look: None,
             title: None,
             team: None,
+            bubble: None,
             backend_id: "hotline".to_string(),
             cwd: format!("/tmp/{id}"),
             reach: None,
@@ -169,6 +171,7 @@ mod tests {
             web_search_policy: None,
             folders: None,
             computer: None,
+            secrets: None,
             voice: None,
             session_checkpoints: Vec::new(),
             last_session_id: None,

@@ -4,6 +4,7 @@ use super::{append, now};
 use crate::contract::WebSearchProvider;
 use crate::log::Log;
 use crate::room;
+use crate::session::consent;
 use crate::wire::RoomHandle;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -17,21 +18,32 @@ pub(super) async fn set_web_search_enabled(
 ) -> Result<Value, String> {
     let gate = room.policy_update_lock();
     let _held = gate.lock().await;
-    let mut disabled = crate::websearch::disabled_on_desk(&room::try_settings(log)?);
-    if enabled {
-        disabled.remove(&provider);
-    } else {
-        disabled.insert(provider);
-    }
-    let names: Vec<&str> = crate::websearch::ORDER
-        .into_iter()
-        .filter(|provider| disabled.contains(provider))
-        .map(crate::websearch::id)
-        .collect();
-    let mut patch = Map::new();
-    patch.insert("webSearch".into(), json!({ "disabled": names }));
-    update_settings(log, patch)?;
+    let mut switches = crate::websearch::Switches::read(&room::try_settings(log)?);
+    switches.set_enabled(provider, enabled)?;
+    write_web_search(log, &switches)?;
     web_search_status(log, room)
+}
+
+/// Sets or clears the instance URL of a provider the person runs themselves
+/// (SearXNG), under the policy gate. Clearing it switches the provider off.
+pub(super) async fn set_web_search_url(
+    log: &Log,
+    room: &Arc<dyn RoomHandle>,
+    provider: WebSearchProvider,
+    url: Option<&str>,
+) -> Result<Value, String> {
+    let gate = room.policy_update_lock();
+    let _held = gate.lock().await;
+    let mut switches = crate::websearch::Switches::read(&room::try_settings(log)?);
+    switches.set_url(provider, url)?;
+    write_web_search(log, &switches)?;
+    web_search_status(log, room)
+}
+
+fn write_web_search(log: &Log, switches: &crate::websearch::Switches) -> Result<(), String> {
+    let mut patch = Map::new();
+    patch.insert("webSearch".into(), switches.to_setting());
+    update_settings(log, patch).map(drop)
 }
 
 /// `settings.update`: each value normalised, tool sources sealed before they
@@ -49,38 +61,23 @@ pub(super) async fn apply_update(
     for (key, value) in &mut patch {
         if !value.is_null() {
             *value = room::normalize_setting(key, value)?;
-            if key == "cookieOffers" {
-                for site in value["sites"].as_array().into_iter().flatten() {
-                    let site = site.as_str().expect("normalization checked site strings");
-                    if crate::computer::cookies::lending::registrable(site).as_deref() != Some(site)
-                    {
-                        return Err(
-                            "Cookie offer sites must be registrable domains, such as example.com."
-                                .into(),
-                        );
-                    }
-                }
-            }
         }
     }
-    let gate = room.policy_update_lock();
-    let _held = gate.lock().await;
+    let held = room.policy_update_lock().lock_owned().await;
     if let Some(value) = patch.get_mut("mcpServers")
         && !value.is_null()
     {
         *value = room.protect_mcp_settings(value)?;
     }
     let servers = patch.contains_key("mcpServers");
-    let cookie_offers = patch.contains_key("cookieOffers");
+    let before = server_ids(log);
     if servers {
         room.invalidate_all()?;
     }
     let updated = update_settings(log, patch)?;
-    if cookie_offers {
-        room.cookie_offer_settings_changed().await?;
-    }
     if servers {
         forget_removed_servers(log)?;
+        clear_consent_for_new_servers(log, &before)?;
         // Replacing or deleting legacy sources also removes their
         // superseded plaintext values from the room's history.
         log.migrate_mcp_settings(|value| {
@@ -88,15 +85,23 @@ pub(super) async fn apply_update(
                 .map_err(std::io::Error::other)
         })
         .map_err(|error| error.to_string())?;
+    }
+    // The invalidate and every durable append are done; let go of the policy
+    // lock before the reattach, which takes each teammate's start gate. The
+    // one order is `start_gate -> policy_update_lock`, so a message closing a
+    // chapter under the start gate cannot deadlock against this.
+    drop(held);
+    if servers {
         room.reattach_all().await?;
     }
     Ok(updated)
 }
 
 /// Each web search provider as the Tools pane lists it: on or off at the
-/// desk, and whether a key is saved. Never a key.
+/// desk, whether a key is saved, and for SearXNG its instance URL. Never a
+/// key.
 pub(super) fn web_search_status(log: &Log, room: &Arc<dyn RoomHandle>) -> Result<Value, String> {
-    let disabled = crate::websearch::disabled_on_desk(&room::try_settings(log)?);
+    let switches = crate::websearch::Switches::read(&room::try_settings(log)?);
     let keyed = room.websearch_keyed();
     Ok(json!(crate::contract::WebSearchStatus {
         providers: crate::websearch::ORDER
@@ -104,8 +109,10 @@ pub(super) fn web_search_status(log: &Log, room: &Arc<dyn RoomHandle>) -> Result
             .map(|provider| crate::contract::WebSearchProviderStatus {
                 provider,
                 name: crate::websearch::display_name(provider).to_string(),
-                enabled: !disabled.contains(&provider),
+                enabled: switches.on(provider),
                 has_key: keyed.contains(&provider),
+                takes_url: crate::websearch::self_hosted(provider),
+                url: switches.url(provider).map(str::to_string),
             })
             .collect(),
     }))
@@ -139,7 +146,7 @@ pub(super) fn update_settings(log: &Log, patch: Map<String, Value>) -> Result<Va
 }
 
 /// The ids of the room's tool sources, as settings hold them now.
-fn server_ids(log: &Log) -> Vec<String> {
+pub(super) fn server_ids(log: &Log) -> Vec<String> {
     room::settings(log)
         .get("mcpServers")
         .and_then(Value::as_array)
@@ -147,6 +154,21 @@ fn server_ids(log: &Log) -> Vec<String> {
         .flatten()
         .filter_map(|server| server["id"].as_str().map(String::from))
         .collect()
+}
+
+/// A server added to the desk reaches every teammate whose policy grants all
+/// of them, which takes away the person's standing consent to hand each of
+/// those work (see [`consent`]).
+fn clear_consent_for_new_servers(log: &Log, before: &[String]) -> Result<(), String> {
+    let after = server_ids(log);
+    for mut persona in room::roster(log) {
+        if let Some(why) = consent::widened(&persona, &persona, before, &after) {
+            consent::clear(log, &mut persona, why)?;
+            persona.updated_at = now();
+            room::append_persona(log, &persona)?;
+        }
+    }
+    Ok(())
 }
 
 /// A tool source removed from settings leaves every teammate's grant with

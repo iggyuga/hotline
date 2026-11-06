@@ -9,6 +9,9 @@ use tokio::sync::broadcast;
 
 /// A room that keeps no links answers a linked desk with this.
 const NOT_LINKED: &str = "This desk is not linked with that one.";
+const NO_COOKIES: &str = "Sharing cookies is unavailable on this room.";
+/// What a room with no desk browser answers anything asked of one.
+const NO_BROWSER: &str = "This desk keeps no browser.";
 
 /// How far a harness sign-in has got, as `agent.auth.poll` answers it: the
 /// state, the sign-in's output so far, and why it failed when it did.
@@ -104,11 +107,12 @@ pub trait RoomHandle: Send + Sync + 'static {
     fn federation_roster_entries(&self) -> Vec<hotline_contract::LinkedTeammate> {
         Vec::new()
     }
-    /// A linked desk published its teammates.
+    /// A linked desk published its teammates, and what it takes.
     fn federation_roster(
         &self,
         _desk_id: &str,
         _teammates: Vec<hotline_contract::LinkedTeammate>,
+        _features: Vec<String>,
     ) -> Result<(), String> {
         Err(NOT_LINKED.into())
     }
@@ -186,7 +190,8 @@ pub trait RoomHandle: Send + Sync + 'static {
     }
     /// Revokes existing execution before a new policy is written to the log.
     fn invalidate(&self, persona_id: &str) -> Result<(), String>;
-    /// A gateway change revokes every session, including cached peer sessions.
+    /// A gateway change revokes every session, with every teammate's threads,
+    /// job agents and exchanges.
     fn invalidate_all(&self) -> Result<(), String>;
     /// Rebuilds a live session from the teammate's current record.
     async fn reattach(&self, persona_id: &str) -> Result<(), String>;
@@ -200,6 +205,12 @@ pub trait RoomHandle: Send + Sync + 'static {
         attachments: Option<Vec<hotline_contract::Attachment>>,
     ) -> Result<(), String>;
     fn cancel(&self, persona_id: &str) -> Result<(), String>;
+    /// Cuts the main conversation's turn for the person to say something
+    /// instead: an answer it was giving a colleague ends as interrupted,
+    /// never as their stop. A room that tells no Interrupt apart stops it.
+    fn interrupt(&self, persona_id: &str) -> Result<(), String> {
+        self.cancel(persona_id)
+    }
     async fn set_model(&self, persona_id: &str, model_id: &str) -> Result<SessionInfo, String>;
     async fn set_mode(&self, persona_id: &str, mode_id: &str) -> Result<SessionInfo, String>;
     async fn set_config(
@@ -303,6 +314,29 @@ pub trait RoomHandle: Send + Sync + 'static {
         false
     }
 
+    /// How many asides this teammate has been left that it has not heard,
+    /// for the roster row.
+    fn asides_unheard(&self, _persona_id: &str) -> usize {
+        0
+    }
+
+    /// How many of this teammate's asides the person has not seen on its
+    /// Noted page, for the roster row.
+    fn asides_unseen(&self, _persona_id: &str) -> usize {
+        0
+    }
+
+    /// The person has seen this teammate's asides.
+    fn asides_seen(&self, _persona_id: &str) -> Result<(), String> {
+        Err("Asides are unavailable on this room.".to_string())
+    }
+
+    /// Loops a colleague into a work thread: a nudge aside, and one answer
+    /// written in the thread.
+    async fn side_loop_in(&self, _side_id: &str, _persona_id: &str) -> Result<(), String> {
+        Err("Side threads are unavailable on this room.".to_string())
+    }
+
     /// Starts a side thread: a second conversation with this teammate.
     async fn side_start(
         &self,
@@ -325,6 +359,12 @@ pub trait RoomHandle: Send + Sync + 'static {
     }
 
     fn side_cancel(&self, _side_id: &str) -> Result<(), String> {
+        Err("Side threads are unavailable on this room.".to_string())
+    }
+
+    /// Cuts a work thread's turn for the person to say something instead:
+    /// the work the turn was doing goes on in the next one.
+    fn side_interrupt(&self, _side_id: &str) -> Result<(), String> {
         Err("Side threads are unavailable on this room.".to_string())
     }
 
@@ -381,15 +421,6 @@ pub trait RoomHandle: Send + Sync + 'static {
         _option_id: &str,
     ) -> Result<(), String> {
         Err("Side threads are unavailable on this room.".to_string())
-    }
-
-    async fn peers_answer_permission(
-        &self,
-        _key: &str,
-        _request_id: &str,
-        _option_id: &str,
-    ) -> Result<(), String> {
-        Err("Peer threads are unavailable on this room.".to_string())
     }
 
     /// Text as an agent writes it, for a tape subscription to forward. Never
@@ -449,6 +480,23 @@ pub trait RoomHandle: Send + Sync + 'static {
 
     /// Every harness a teammate could run on here, the built-in one first.
     async fn backends(&self) -> Vec<hotline_contract::BackendChoice>;
+
+    /// Where each harness this desk runs stands on updates, as last checked.
+    /// A room that runs no harnesses has none.
+    fn harness_updates(&self) -> hotline_contract::HarnessUpdates {
+        hotline_contract::HarnessUpdates::default()
+    }
+    /// Checks every harness now.
+    async fn harness_updates_check(&self) -> hotline_contract::HarnessUpdates {
+        hotline_contract::HarnessUpdates::default()
+    }
+    /// Updates one harness, every part of it that is behind.
+    async fn harness_update(
+        &self,
+        _backend_id: &str,
+    ) -> Result<hotline_contract::HarnessUpdate, String> {
+        Err("This desk runs no agent harnesses to update.".into())
+    }
 
     /// The skills catalog: built-ins, then the gateway folder and the
     /// person's own, then — for a named teammate — what is in its own
@@ -525,8 +573,9 @@ pub trait RoomHandle: Send + Sync + 'static {
         Err("Manual model IDs are unavailable on this room.".into())
     }
 
-    /// A teammate is gone: its agent is stopped, every peer session it was a
-    /// side of is dropped, and nothing is kept for its id.
+    /// A teammate is gone: its agent, its threads and its jobs' agents are
+    /// stopped, every exchange it was a side of is stopped, and nothing is
+    /// kept for its id.
     fn forget(&self, persona_id: &str);
 
     /// Test harnesses without a runtime return conservative, explicit defaults.
@@ -545,6 +594,59 @@ pub trait RoomHandle: Send + Sync + 'static {
         &self,
         persona_id: &str,
     ) -> Result<hotline_contract::ComputerStatus, String>;
+    /// The last picture of a teammate's desk browser, when it has one.
+    fn browser_snapshot(&self, _persona_id: &str) -> Option<hotline_contract::BrowserSnapshot> {
+        None
+    }
+    /// The picture a seat driving the browser polls: taken again while the
+    /// person has it, the last one otherwise.
+    async fn browser_snapshot_fresh(
+        &self,
+        persona_id: &str,
+    ) -> Option<hotline_contract::BrowserSnapshot> {
+        self.browser_snapshot(persona_id)
+    }
+    /// The person takes a teammate's desk browser over (`taken`) or hands it
+    /// back, and the browser as it is then.
+    async fn browser_take(
+        &self,
+        _persona_id: &str,
+        _taken: bool,
+    ) -> Result<Option<hotline_contract::BrowserView>, String> {
+        Err(NO_BROWSER.into())
+    }
+    /// The person's input on a desk browser they have taken over.
+    async fn browser_input(
+        &self,
+        _persona_id: &str,
+        _input: &hotline_contract::BrowserInput,
+    ) -> Result<Option<hotline_contract::BrowserSnapshot>, String> {
+        Err(NO_BROWSER.into())
+    }
+    /// Back, forward or reload on a desk browser the person has taken over.
+    async fn browser_step(
+        &self,
+        _persona_id: &str,
+        _step: hotline_contract::BrowserStep,
+    ) -> Result<Option<hotline_contract::BrowserSnapshot>, String> {
+        Err(NO_BROWSER.into())
+    }
+    /// An address the person typed, on a desk browser they have taken over.
+    async fn browser_go(
+        &self,
+        _persona_id: &str,
+        _url: &str,
+    ) -> Result<Option<hotline_contract::BrowserSnapshot>, String> {
+        Err(NO_BROWSER.into())
+    }
+    /// Visit anyway, on a desk browser the person has taken over whose last
+    /// load was refused for its certificate.
+    async fn browser_visit_anyway(
+        &self,
+        _persona_id: &str,
+    ) -> Result<Option<hotline_contract::BrowserSnapshot>, String> {
+        Err(NO_BROWSER.into())
+    }
     /// Brings a teammate's computer up with its session. A room with no
     /// computers under it has nothing to start.
     async fn computer_start(&self, _persona_id: &str) -> Result<(), String> {
@@ -555,30 +657,57 @@ pub trait RoomHandle: Send + Sync + 'static {
     async fn computer_update(&self, persona_id: &str) -> Result<(), String>;
     async fn computer_restart(&self, persona_id: &str) -> Result<(), String>;
 
-    /// The host browsers the operator could bring cookies from. Names only.
-    /// Defaults to none: a room without a desk under it offers no host.
-    async fn computer_browsers(&self) -> Vec<hotline_contract::HostBrowser> {
-        Vec::new()
-    }
-    /// The sites in one host browser profile and how many cookies each has.
-    /// Domains and counts only; no value is read out.
-    async fn computer_cookies_preview(
-        &self,
-        _browser_id: &str,
-        _profile_id: &str,
-    ) -> Result<Vec<hotline_contract::CookieSite>, String> {
-        Err("Browser cookie import is unavailable on this room.".to_string())
-    }
-    /// Copies the ticked sites' cookies from a host browser into the
-    /// teammate's computer, and answers with the sites actually imported.
-    async fn computer_cookies_import(
+    /// The person's cookies shared with a teammate, a row a site.
+    async fn cookie_lends(
         &self,
         _persona_id: &str,
+    ) -> Result<Vec<hotline_contract::CookieLend>, String> {
+        Err(NO_COOKIES.into())
+    }
+    /// The sites the person is signed into across the switched-on sources.
+    /// Site names only, read when asked.
+    async fn cookie_lendable(&self) -> Result<hotline_contract::CookieOfferSites, String> {
+        Err(NO_COOKIES.into())
+    }
+    async fn cookie_lend(
+        &self,
+        _persona_id: &str,
+        _site: &str,
+    ) -> Result<hotline_contract::CookieLend, String> {
+        Err(NO_COOKIES.into())
+    }
+    async fn cookie_lend_set(
+        &self,
+        _persona_id: &str,
+        _id: &str,
+        _keep_fresh: Option<bool>,
+        _ends: Option<hotline_contract::CookieLendEnds>,
+    ) -> Result<hotline_contract::CookieLend, String> {
+        Err(NO_COOKIES.into())
+    }
+    /// The browser profiles found here, each switched on or off as a
+    /// cookie source. Reads no cookie store.
+    async fn cookie_sources(&self) -> Result<hotline_contract::CookieSources, String> {
+        Err(NO_COOKIES.into())
+    }
+    async fn cookie_source_set(
+        &self,
         _browser_id: &str,
         _profile_id: &str,
-        _domains: &[String],
-    ) -> Result<Vec<hotline_contract::CookieSite>, String> {
-        Err("Browser cookie import is unavailable on this room.".to_string())
+        _on: bool,
+    ) -> Result<hotline_contract::CookieSources, String> {
+        Err(NO_COOKIES.into())
+    }
+    async fn cookie_holders(&self) -> Result<Vec<hotline_contract::CookieHolder>, String> {
+        Err(NO_COOKIES.into())
+    }
+    /// The local addresses a teammate's desk browser may always open.
+    async fn browser_local_list(&self, _persona_id: &str) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+    /// Takes an "Always allow" back.
+    async fn browser_local_remove(&self, _persona_id: &str, _origin: &str) -> Result<(), String> {
+        Err(NO_BROWSER.into())
     }
     async fn computer_cookies_push(
         &self,
@@ -587,26 +716,6 @@ pub trait RoomHandle: Send + Sync + 'static {
     ) -> Result<Vec<hotline_contract::CookieSite>, String> {
         Err("Cookie transfer is unavailable on this room.".into())
     }
-    /// What has been brought over to a teammate's computer, by browser and
-    /// profile, with the sites.
-    async fn computer_cookies_list(
-        &self,
-        _persona_id: &str,
-    ) -> Result<Vec<hotline_contract::CookieImport>, String> {
-        Err("Browser cookie import is unavailable on this room.".to_string())
-    }
-    /// Takes brought-over cookies back out: one site, or the whole import.
-    /// Answers the record as it stands afterwards.
-    async fn computer_cookies_forget(
-        &self,
-        _persona_id: &str,
-        _browser_id: &str,
-        _profile_id: &str,
-        _domain: Option<&str>,
-    ) -> Result<Vec<hotline_contract::CookieImport>, String> {
-        Err("Browser cookie import is unavailable on this room.".to_string())
-    }
-
     /// The web search providers that have a key saved. Never a key.
     fn websearch_keyed(&self) -> std::collections::HashSet<hotline_contract::WebSearchProvider> {
         std::collections::HashSet::new()
@@ -671,26 +780,18 @@ pub trait RoomHandle: Send + Sync + 'static {
     async fn computer_cookie_offers(&self, _persona: &str) -> Vec<hotline_contract::CookieOffer> {
         Vec::new()
     }
-    async fn computer_cookie_blocked(&self) -> Vec<hotline_contract::CookieOfferBlock> {
-        Vec::new()
-    }
     async fn computer_cookie_sites(&self) -> Result<hotline_contract::CookieOfferSites, String> {
         Err("Cookie discovery unavailable.".into())
     }
-    /// Called under the policy gate after saving the offer preference.
-    async fn cookie_offer_settings_changed(&self) -> Result<(), String> {
-        Ok(())
-    }
-    async fn computer_cookie_reset(&self, _persona: &str, _site: &str) -> Result<(), String> {
-        Err("Cookie offers unavailable.".into())
-    }
+    /// Answers a teammate's cookie ask: Use Cookies, Open Browser or Not now.
     async fn computer_cookie_answer(
         &self,
         _persona: &str,
         _id: &str,
         _answer: hotline_contract::CookieOfferAnswer,
+        _source: Option<hotline_contract::CookieOfferSource>,
     ) -> Result<(), String> {
-        Err("Cookie offers unavailable.".into())
+        Err("Cookie asks unavailable.".into())
     }
     async fn computer_cookie_remove(&self, _persona: &str, _id: &str) -> Result<(), String> {
         Err("Cookie offers unavailable.".into())

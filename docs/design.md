@@ -179,8 +179,9 @@ resolves vault connections and their discovery/manual records once per request,
 using one room snapshot for credentials and enabled models. No secret survives
 in a listing cache. Thread listing scans the side and pair directories once,
 reads each selected tape once, and asks the shared fold for thread links without
-copying unrelated side histories. Pair working state comes from live sessions,
-not from rebuilding the peer history list.
+copying unrelated side histories. A pair's thread has no agent of its own: its
+summary names the teammate answering one of its questions, from the room's
+record of its requests, and the list reads it as live from that record.
 
 ### 2. A wire of commands and subscriptions
 
@@ -455,8 +456,9 @@ are withdrawn. A failed first briefing is not treated as a successful restoratio
 Error cards use sanitized structured details carried inside the existing notice
 text, after a plain-language title and summary. The JSONL event shape, segment
 layout and importer remain byte-compatible; older clients can still read the
-notice. The desktop expands details on demand, including plain-text legacy
-errors. Image normalization and provider research are in [image input](image-input.md).
+notice. The desktop's card leads with what happened in the report's own words,
+the title and summary, or a plain-text legacy error's first line split at its
+colon, and expands the raw details on demand. Image normalization and provider research are in [image input](image-input.md).
 
 The session vocabulary is ACP's: a prompt is content blocks, an update is a
 session update, a permission is a request with options. The in-process
@@ -529,7 +531,7 @@ caller and recipient and offers a session grant, a standing sender grant, or
 denial. A standing grant is an `allowedSenders` id on the recipient; it
 survives rename and restart, while a session grant is tied to both live
 capability leases and expires on session or chapter replacement. Revocation
-clears waits, queued work and cached peer sessions. An authorized reply does
+clears waits, queued work and temporary grants. An authorized reply does
 not grant the reverse direction or any third party.
 
 A card a teammate raised to ask the person is the teammate's to take back.
@@ -1078,12 +1080,24 @@ is read-only reference and is not modified by work here.
 
 ### Teammate messages: ask or hand off
 
-`message_teammate(to, message, intent)` defaults to `ask`: a bounded answer or
-review in a side session with none of the recipient's main conversation. Ask
-is not tool-free: the recipient uses its own workspace and granted tools.
+`message_teammate(to, message, intent)` defaults to `ask`: an answer or review
+from where the memory is (decision 1 of
+[design/thread-awareness.md](design/thread-awareness.md)): the recipient's main
+conversation when it is idle, else a work thread of the recipient's, seeded
+with what that conversation knows, which answers at once and leaves it an
+aside saying what it answered. There is no session of the pair's own. Ask is
+not tool-free: the recipient uses its own workspace and granted tools.
 `handoff` opens a work thread of the recipient's own, which starts from its
 main conversation's context, to implement or continue work there; the main
 conversation is never interrupted by it.
+The handoff's request id names that thread to its sender, the way an agent's
+id does in Claude Code. A later handoff that passes it as `thread` lands in the
+same thread, behind any turn in flight there, and the recipient takes it up
+with everything said in the thread before; a handoff without `thread` opens a
+new one. Asking the sender to choose, rather than guessing from timing or
+topic, keeps a colleague's unrelated work out of a thread and a follow-up out
+of a fresh one. Only the teammate that opened a thread on that recipient
+continues it; an ask that passes it is answered in that thread.
 The recipient never silently promotes an Ask. Neither intent overrides the
 person or expands the recipient's permissions.
 
@@ -1102,6 +1116,19 @@ intents, pause the pair. Receipts do not count. Queued requests and completed
 results wait without loss. The person's Keep going resets the counter; Stop
 exchange settles outstanding work and writes an explicit notice. Hearing from
 the person also resets the pair. These actions do not create new grants.
+A handoff stands until Stop exchange, a revocation or an unlink releases it,
+its result back or not, and its thread's link says when it no longer does
+(`handoffEnded`): the window shows only that, never inferring it. The request's
+`released` and the link's `handoffEnded` are optional and left out while
+false, so a record or a link without them, the reference tree's included, is a
+handoff that stands, and the segment layout and the importer are unchanged.
+
+The queue is not single file. Each time the pair is looked at, every request
+goes as far as it can, so a handoff at work in its thread, or one waiting on
+the person or on a linked desk, holds up nothing behind it, in either
+direction. Neither does a request still being taken up, which may wait on the
+person's first-contact card: it waits on a task of its own. Asks still take
+turns on the pair's thread: one waits while another is taken up or answered.
 
 Restart recovery preserves paused queues and completed results. Work known to
 have started is not blindly replayed: an interrupted turn returns an explicit
@@ -1122,6 +1149,28 @@ answer even if the desk stopped before dispatch. Starting that continuation
 is recorded before calling the driver, so an interrupted continuation is still
 uncertain work, never a replay. Old requests without action ids retain the old
 settlement rules; no route is guessed from conversation text.
+
+A request ends only when someone ends it: Stop exchange, or a revocation of
+either teammate (a policy change, a stop or a removal). A chapter turning over
+or reopened, and a rebuild of the main session for what changes the session
+and not what the teammate may do (its computer joining or made again, an MCP
+sign-in completing, each between turns), leave it standing, so its result
+still comes back (decided with Kelviny Moura's #203, 2026-10-30; before, any
+of these ended every request the teammate had sent or been given). Its leases
+are each teammate's lasting authority: `CapabilityEpoch` keeps an `authority`
+beside its `generation`, a swap or rebuild advances the generation only, and a
+stop or a policy update advances both. A sign-out, a server removed and a
+policy change narrow reach and still revoke.
+
+The person's "Always allow" is consent, not a session's authority, so no
+reattach, restart or sign-out ends it (decided 2026-10-30, task-316; before,
+every reattach tombstoned it and the next restart asked again while the
+settings still said Always). Only the recipient's access growing clears it,
+because the work agreed to could then do more than the person agreed to:
+reach to the whole machine, a new workspace, a folder or mount added or made
+writable, a secret given to its computer, its computer turned on, or an MCP
+server granted. Clearing takes the caller off `allowedSenders` as well, and
+the next card names what grew.
 
 ### The team lead
 
@@ -1333,70 +1382,41 @@ A computer returning 404 on the use door gets automatic policy for all keys,
 with one stderr explanation per running endpoint; the vault keeps the person's
 choice for a newer computer.
 
-### A host browser session is lent only after Use
+### A teammate asks for a sign-in; the desk never offers one
 
-The same two-second computer watch polls `GET /pages`, taking only HTTP(S)
-origins. On the first appearance of a registrable site during a live teammate
-session, the core copies each host browser's SQLite cookie store and reads
-only `host_key` (Chromium) or `host` (Firefox). Discovery neither launches a
-browser nor asks its keychain to decrypt. A missing `/pages` door offers
-nothing. If several profiles have the site, the first browser by id and its
-first profile supplies one offer; the card names that browser and profile.
+(epic-34, docs/design/sign-ins.html A, B and E, George's wording.) Only the
+teammate knows a page is a wall: GitHub answers a private pull request with
+404, not a sign-in form. So the desk raises no card on navigation, from the
+desk browser or a computer, and the offers switch, Sites, Never for this site
+and the day's Not now quieting are gone with the watch that offered. An old
+room's `cookieOffers` setting is skipped on read, an old Never record is
+never read, and an old pending `cookie_offer` expires at start; a share
+record (`cookie_offer`, Lent) stays listed and removable from the pane, and
+the conversation no longer draws one.
 
-An installed browser whose data folder the host refuses is not an empty
-cookie inventory. For an otherwise eligible site, the first affected
-teammate's chat says why once per browser per desk run, with the Full Disk
-Access remedy on macOS. Settings' blocked import picker uses the same
-explanation, naming Hotline's app bundle or the actual development binary.
-Refused discovery leaves sites eligible for the next poll, so the same open
-page can get an offer after access becomes available; a readable browser
-can still supply its one card while another is refused.
+The teammate calls `ask_cookies` with a site and its reason. One `cookie_ask`
+card shows a lock, the site (`github.com`) and the reason, and three answers
+in order: **Use Cookies** (primary when a browser has the site) copies that
+site's cookies from the browser named small under it ("From Brave"), with a
+chooser when several do, the one last shared from first; **Sign In** opens
+username and password in this same card, with Save to Secrets ticked; **Open
+Browser** opens the teammate's browser for the person, the desk browser's
+pane or the computer's screen. The corner's × (tooltip Not now) tells the
+teammate no, and it cannot ask for that site again until the person next
+writes to it. One card per site while it is up. Settled, it folds to one
+line: `github.com · Cookies from Brave`, `· Signed in`, `· Browser opened`,
+`· Not now`.
 
-The additive `cookie_offer` event is one shared desk/phone card. Use always
-asks: it says the teammate will be signed in as the person. Only an explicit
-`computer.cookies.answer` with `use`, bound to the source, teammate, site,
-running computer and live capability lease, opens cookie values through the
-existing browser reader. The PSL, including private suffixes, bounds the
-selection to the registrable domain and subdomains; expired cookies stay on
-the host. Values pass only to the authenticated computer login door. Not now
-lasts for this session; Never for this site is a per-teammate room record,
-undone with Undo in Settings → Computer → Sites. Voice cannot answer the card.
-
-The room's `cookieOffers` setting defaults to `{enabled: true}` on old and
-new desks. An absent `sites` list means all registrable sites; a list means
-only those sites, and an empty list means none. Settings → Computer owns the
-switch and the Sites page. Selecting every listed site saves no list, so new
-sites are eligible too. The page groups host-column discovery by registrable
-domain and names each browser and profile, with search, Save, Back and the
-per-teammate Never blocks' Undo. It explains that google.com, apple.com and
-microsoft.com lend the whole account.
-
-Off returns before the computer's pages or any host browser discovery is
-read. Settings writes, automatic discovery and offer answers share the
-policy gate; an update waits for a discovery already in flight, expires
-pending cards before its reply and writes a notice saying offers are off.
-Narrowing the list also expires pending cards outside it. A poll skips a busy
-policy gate rather than waiting while holding its computer watch. Accepted
-lends stay removable. Only opening Sites explicitly reads host names while
-offers are off; opening Computer or reading the preference does not.
-Desk and owner seats may change the setting and discover sites; the phone
-has a narrow preference read, without access to host discovery or room writes.
-
-A metadata-only Unconfirmed record precedes delivery, so a crash midway still
-leaves Remove available; only confirmed delivery says Signed in as you.
-Each lend has a unique `lent-<browser>-<profile>-<id>` login, so another site
-cannot overwrite its removal record. The settled card and computer pane say
-Signed in as you and offer Remove. It calls `DELETE /logins/{name}` with
-`domains: [site]` and tells the agent that the session was taken back; Use
-tells it it may reload. These records survive restart, while saved pending
-cards expire and have no authority. Removal clears the container's browser
-and saved login, not the person's host cookies or the site's session token.
-Existing event shapes, segments and the importer are unchanged.
-
-The native phone renders this additive card in its own repository; this tree
-proves its subscription and answer protocol through both authenticated seats.
-Task-274 supplies the computer's pages door. A real Brave/Porkbun sign-in and
-removal on George's Mac remains a device acceptance check.
+The card is a credential capture with cookie parts, so Sign In is
+`secrets.capture.answer` with the card's id and reuses the capture's lock,
+lease, lifetime and vault path; the other answers are
+`computer.cookies.answer` (`use` with an optional `source`, `open_browser`,
+`not_now`). A login given without Save to Secrets is stored and granted for
+an hour, then the sweep removes it; the card's `keptUntil` makes that
+survive a closed desk. The card and its answers are the same for a desk
+browser and a computer; only where the cookies land and what Open Browser
+opens differ. The phone answers through the same commands; its own card is a
+separate item. Every outcome reaches the teammate without a value.
 
 ### Teammate looks: the person's choice, read by the window
 
