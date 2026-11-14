@@ -10,6 +10,7 @@ const MOOD_OF: Record<ActivityPhase, Mood> = {
 	search: "attentive",
 	edit: "work",
 	execute: "work",
+	talking: "attentive",
 	doing: "work",
 	writing: "work",
 	blocked: "needy",

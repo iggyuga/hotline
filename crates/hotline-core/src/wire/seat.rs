@@ -186,6 +186,21 @@ impl Seat {
         capabilities
     }
 
+    /// The capabilities, and `browserStream` for a seat away from the desk
+    /// that may watch a teammate's browser, where `room`'s browser is a live
+    /// screen.
+    pub(super) fn capabilities_with(
+        self,
+        parts: &Parts,
+        room: &dyn super::RoomHandle,
+    ) -> Vec<&'static str> {
+        let mut capabilities = self.capabilities_for(parts);
+        if matches!(self, Seat::Owner | Seat::Phone) && room.browser_streams() {
+            capabilities.push("browserStream");
+        }
+        capabilities
+    }
+
     pub(super) fn capabilities_for(self, parts: &Parts) -> Vec<&'static str> {
         let mut capabilities = self.capabilities();
         if matches!(self, Seat::Owner | Seat::Desk)
@@ -256,8 +271,7 @@ fn federation_command(command: &Command) -> bool {
 /// thread only; a pair raises no card, so there is none there for it to
 /// answer; a job is cancelled, and its firing stopped,
 /// only where `schedule.cancel` is run; and a thread it could not subscribe to it
-/// cannot page. `thread.list` leaves out what it could not read, and pairs for
-/// the same reason `peers.list` is refused.
+/// cannot page. `thread.list` leaves out what it could not read.
 fn phone_thread_command(command: &Command) -> bool {
     match command {
         Command::ThreadPrompt { thread, .. } => thread.kind == ThreadKind::Side,

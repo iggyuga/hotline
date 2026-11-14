@@ -415,9 +415,15 @@
 		width: 100%;
 		cursor: zoom-in;
 	}
+	/* The drawing at its own size, shrunk to the bubble when it is wider.
+	 * Its width and shape are set on it (Mermaid.tsx) and its box is counted
+	 * without the padding, so the box is the drawing's size before the
+	 * picture has loaded, and an empty one of the same size stands in for
+	 * a picture being made again. */
 	.mermaid-diagram {
 		display: block;
-		max-width: 100%;
+		box-sizing: content-box;
+		max-width: calc(100% - 24px);
 		height: auto;
 		margin: 0 auto;
 		padding: 14px 12px 12px;
@@ -994,6 +1000,13 @@ html[data-platform="macos"]:not([data-fullscreen]) .remote-browser {
 /* A crosshair only while a click lands on the page. */
 .remote-browser-page.yours {
 	cursor: crosshair;
+}
+/* A live page shows the person's own pointer: the page's is not streamed. */
+canvas.remote-browser-page {
+	display: block;
+}
+.remote-browser-page.live.yours {
+	cursor: default;
 }
 .remote-browser-page img {
 	display: block;
