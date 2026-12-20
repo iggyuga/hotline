@@ -29,6 +29,11 @@
     allow(clippy::disallowed_methods, reason = "tests start processes freely")
 )]
 
+// Fork: the toolbar inset is off (see below), so most of lights.rs is unused on macOS.
+#[cfg_attr(
+    target_os = "macos",
+    allow(dead_code, reason = "the fork leaves the toolbar inset off")
+)]
 mod lights;
 #[cfg(target_os = "macos")]
 mod notify;
@@ -317,8 +322,10 @@ pub(crate) fn desk_window(
     let window = window.build()?;
     #[cfg(target_os = "linux")]
     allow_microphone(&window);
-    #[cfg(target_os = "macos")]
-    lights::inset(&window);
+    // Fork: no empty toolbar on the window. With it in, a click at the
+    // strip's right end (the menu key) crashed the app on macOS 26 inside
+    // AppKit's title bar hit test; the traffic lights stay where AppKit
+    // puts them for an Overlay window.
     // The plugin writes size and place to disk on exit, and only
     // updates its cache on close, so a hide that is not an exit
     // would lose the last place unless we save now.
