@@ -43,12 +43,12 @@ describe("Ask or hand off", () => {
 		expect(runs.map((run) => run.id)).toEqual(["old-thought", "new-thought"]);
 	});
 
-	test("a handoff is quiet and inspectable, and says when it is still queued", () => {
-		expect(deliveryLine(delivery)).toEqual({ name: "Mack", said: "handed you: Implement the fix and report back." });
+	test("a handoff is quiet and inspectable, said in the person's terms (never \"handed you\"), and says when it is still queued", () => {
+		expect(deliveryLine(delivery, "Ada")).toEqual({ name: "Mack", said: "handed this to Ada · Implement the fix and report back." });
 		expect(deliveryMissed(delivery)).toBe(false);
 		const html = transcript([delivery]);
 		expect(html).toContain("<button");
-		expect(html).toContain("handed you: Implement the fix");
+		expect(html).toContain("handed this to Ada · Implement the fix");
 		expect(html).not.toContain("queued");
 		expect(html).not.toContain("Linked with");
 		const queued = transcript([{ ...delivery, receipt: "sent" }]);
@@ -57,33 +57,106 @@ describe("Ask or hand off", () => {
 	});
 
 	test("an answer's preview skips an opener that only acknowledges the work", () => {
-		expect(deliveryLine({ ...delivery, text: "On it.\n\n7.0.0-31-generic" })?.said).toBe("handed you: 7.0.0-31-generic");
-		expect(deliveryLine({ ...delivery, text: "Sure!" })?.said).toBe("handed you: Sure!");
-		expect(deliveryLine({ ...delivery, text: "On it now, the build is red" })?.said).toBe("handed you: On it now, the build is red");
+		expect(deliveryLine({ ...delivery, text: "On it.\n\n7.0.0-31-generic" }, "Ada")?.said).toBe("handed this to Ada · 7.0.0-31-generic");
+		expect(deliveryLine({ ...delivery, text: "Sure!" }, "Ada")?.said).toBe("handed this to Ada · Sure!");
+		expect(deliveryLine({ ...delivery, text: "On it now, the build is red" }, "Ada")?.said).toBe("handed this to Ada · On it now, the build is red");
 	});
 
 	test("a quoted line reads as words, not markdown", () => {
-		expect(deliveryLine({ ...delivery, text: "`GET /receipts` is **live**" })?.said).toBe("handed you: GET /receipts is live");
+		expect(deliveryLine({ ...delivery, text: "`GET /receipts` is **live**" }, "Ada")?.said).toBe("handed this to Ada · GET /receipts is live");
 	});
 
-	test("the pending pair pause offers Keep going and Stop exchange", () => {
+	test("the pending pair pause offers Keep going and Stop", () => {
 		const html = transcript([pause]);
 		expect(html).toContain("Ada");
 		expect(html).toContain("Mack");
 		expect(html).toContain("12");
-		expect(html).toContain("Keep going");
-		expect(html).toContain("Stop exchange");
+		expect(html).toContain(">Keep going<");
+		expect(html).toContain(">Stop<");
+		expect(html).not.toContain("Stop exchange");
 		expect(html).not.toContain("Unlink");
 	});
 
-	for (const [status, label] of [["resumed", "Exchange resumed"], ["stopped", "Exchange stopped"]] as const) {
+	for (const [status, label] of [["resumed", "Exchange resumed"], ["stopped", "Stopped. Write to either of them to start again."]] as const) {
 		test(`a ${status} pause has no live decision buttons`, () => {
 			const html = transcript([{ ...pause, status }]);
 			expect(html).toContain(label);
 			expect(html).not.toContain("Keep going");
-			expect(html).not.toContain("Stop exchange");
+			expect(html).not.toContain(">Stop<");
 		});
 	}
+
+	test("a waiting pause is one of the cards in Needs you, with its line, until it is answered", async () => {
+		const { askLine, openAsks } = await import("../src/components/transcript/AskCard");
+		expect(openAsks([pause]).map((ask) => ask.id)).toEqual(["pause-123"]);
+		expect(askLine(openAsks([pause])[0]!, "Ada")).toBe("Paused with Mack");
+		expect(openAsks([{ ...pause, status: "stopped" }])).toEqual([]);
+		expect(openAsks([{ ...pause, status: "resumed" }])).toEqual([]);
+	});
+
+	const upInAccess: Extract<TranscriptEvent, { kind: "permission" }> = {
+		kind: "permission",
+		id: "perm:collab:1",
+		ts: 3,
+		requestId: "collab:1",
+		title: "Goldie is asking Huck for work\n\nHuck has more access than Goldie and works with its own access: your whole Mac.",
+		options: [
+			{ optionId: "allow", name: "Allow", kind: "allow_once" },
+			{ optionId: "allow_always", name: "Always", kind: "allow_always" },
+			{ optionId: "deny", name: "Deny" },
+		],
+		teammateAsk: { fromId: "goldie", fromName: "Goldie", toId: "huck", toName: "Huck", titles: ["Check the harbour"], asks: 1 },
+	};
+	/** Fig on the linked desk powerhouse asks Goldie: the card is on Goldie's tape. */
+	const fromPowerhouse: Extract<TranscriptEvent, { kind: "permission" }> = {
+		...upInAccess,
+		id: "perm:collab:2",
+		requestId: "collab:2",
+		title: "Fig is asking Goldie for work\n\nFrom powerhouse. Goldie runs on Claude Code and works with its own access.",
+		teammateAsk: { fromId: "powerhouse/fig", fromName: "Fig", toId: "goldie", toName: "Goldie", desk: "powerhouse", titles: ["Summarise yesterday's QA notes"], asks: 1 },
+	};
+	const drawn = (personaId: string, events: TranscriptEvent[]) =>
+		renderToStaticMarkup(<Transcript personaId={personaId} name={personaId} events={events} streaming={[]} live={false} focus={null} />);
+
+	test("task-577 a teammate's ask in the asked teammate's conversation is one quiet line, not a card, until and after it is answered", () => {
+		const waiting = drawn("goldie", [fromPowerhouse]);
+		expect(waiting).not.toContain("ask-card");
+		expect(waiting).not.toContain("<button");
+		expect(waiting).toContain('class="ask-settled"');
+		expect(waiting).toContain(">Fig on powerhouse asked for work: Summarise yesterday&#x27;s QA notes<");
+		expect(waiting).toContain('class="ask-chip">waiting on you<');
+		for (const [decision, decidedOptionName, said] of [
+			["allow", "Allow", "Allowed"],
+			["allow_always", "Always", "Always allowed"],
+			["deny", "Deny", "Denied"],
+			["expired", "Expired unanswered", "Expired"],
+		] as const) {
+			const settled = drawn("goldie", [{ ...fromPowerhouse, decision, decidedOptionName }]);
+			expect(settled).toContain(`class="ask-chip">${said}<`);
+			expect(settled).toContain(">Fig on powerhouse asked for work: Summarise yesterday&#x27;s QA notes<");
+			expect(settled).not.toContain("<button");
+		}
+	});
+
+	test("task-577 the asker's own conversation says whom it asked, and the line has no third name", () => {
+		const html = drawn("goldie", [upInAccess]);
+		expect(html).toContain(">Asked Huck for work: Check the harbour<");
+		expect(html).not.toContain("ask-settled-who");
+		expect(html).not.toContain("wants");
+	});
+
+	test("task-577 in Needs you a teammate's ask is who asks whom, asker first with its desk, and the ask's title", async () => {
+		const { askLine, openAsks } = await import("../src/components/transcript/AskCard");
+		expect(askLine(openAsks([fromPowerhouse])[0]!, "Goldie")).toBe("Fig on powerhouse is asking Goldie: Summarise yesterday's QA notes");
+		expect(askLine(openAsks([upInAccess])[0]!, "Goldie")).toBe("Goldie is asking Huck: Check the harbour");
+		expect(openAsks([{ ...upInAccess, decision: "deny", decidedOptionName: "Deny" }])).toEqual([]);
+	});
+
+	test("task-577 a teammate's card raised before the desk named who asks whom still reads as its heading", async () => {
+		const { teammateAskLine } = await import("../src/components/transcript/Asks");
+		const { teammateAsk: _, ...older } = { ...upInAccess, title: "Goldie wants Huck to do work\n\nHuck has more access than Goldie." };
+		expect(teammateAskLine(older, "goldie")).toBe("Goldie wants Huck to do work");
+	});
 
 	test("Answering names the sender only until the person speaks or the turn finishes", () => {
 		expect(turnCauseLine([delivery])).toBe("Answering Mack");
@@ -93,15 +166,15 @@ describe("Ask or hand off", () => {
 
 	test("ask replies still open as answers, not handoffs", () => {
 		const answer = { ...delivery, cause: { ...handoff, kind: "peer" as const, status: "done" as const } };
-		expect(deliveryLine({ ...answer, text: "pong" })).toEqual({ name: "Mack", said: "pong" });
+		expect(deliveryLine({ ...answer, text: "pong" }, "Ada")).toEqual({ name: "Mack", said: "pong" });
 		// The answer the turn ended on, not what it said on the way there.
 		const turn = "on it — let me check the changelog file and the release note first.\n\nThe 0.46 Windows fix is the **bind path fix**.";
-		expect(deliveryLine({ ...answer, text: turn, cause: { ...answer.cause, answer: "The 0.46 Windows fix is the bind path fix." } })).toEqual({
+		expect(deliveryLine({ ...answer, text: turn, cause: { ...answer.cause, answer: "The 0.46 Windows fix is the bind path fix." } }, "Ada")).toEqual({
 			name: "Mack",
 			said: "The 0.46 Windows fix is the bind path fix.",
 		});
 		expect(turnCauseLine([answer])).toBe("Answering Mack");
-		expect(deliveryLine({ ...answer, cause: { ...answer.cause, status: "failed" } })).toEqual({
+		expect(deliveryLine({ ...answer, cause: { ...answer.cause, status: "failed" } }, "Ada")).toEqual({
 			name: "Mack",
 			said: "didn't answer · Implement the fix",
 		});
@@ -113,7 +186,7 @@ describe("Ask or hand off", () => {
 			text: "Which port?",
 			cause: { kind: "question" as const, requestId: "r", personaId: "ada", name: "Ada", threadKey: "ada~mack", about: "Which port?" },
 		};
-		expect(deliveryLine(question)).toEqual({ name: "Ada", said: "asks: Which port?" });
+		expect(deliveryLine(question, "Mack")).toEqual({ name: "Ada", said: "asks: Which port?" });
 	});
 
 	const marker: Extract<TranscriptEvent, { kind: "peer" }> = {

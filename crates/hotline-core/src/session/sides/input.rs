@@ -1,8 +1,77 @@
 //! Typed input and live-call work enter the same thread occupant.
 use super::*;
 use crate::session::exchanges::steered_text;
+use hotline_voice::call_room::Handed;
 
 impl Room {
+    pub(in crate::session) async fn wake_call_inbox(
+        self: &Arc<Self>,
+        persona: &str,
+        thread: &ThreadId,
+        origin: crate::voice::Origin,
+        text: &str,
+    ) {
+        let Ok(_working) = self.working() else { return };
+        let _admission = self.sides.waking.lock().await;
+        if self
+            .attached_voice(thread)
+            .is_none_or(|current| current.call_id != origin.call_id)
+        {
+            return;
+        }
+        let (side, launch) = match self.live_side(&thread.key) {
+            Ok(side) => (side, None),
+            Err(_) => match self.wake_work(&thread.key, false, None).await {
+                Ok(placed) => placed,
+                Err(_) => return,
+            },
+        };
+        if side.persona_id != persona || side.capability.check().is_err() {
+            return;
+        }
+        let line = Line {
+            call_inbox: true,
+            return_for: None,
+            said: None,
+            voice: Some(origin),
+            text: crate::session::timed(now_ms(), text),
+            attachments: Vec::new(),
+            request: None,
+            from: None,
+            delivery: None,
+            wake: false,
+            steer: false,
+        };
+        if !self.can_offer_call_inbox(&side, &line) {
+            return;
+        }
+        {
+            let turns = lock(&side.turns);
+            if turns.running
+                && let Some(driver) = side.driver()
+            {
+                // Once attempted, even a refusal or unconsumed input is done.
+                // A colleague's question keeps its turn to itself.
+                if self.person_steers(&side) && driver.steer(line.text.clone(), Vec::new()) {
+                    lock(&side.steered).push(line);
+                }
+                return;
+            }
+        }
+        self.queue_in_side(&side, line);
+        if let Some(launch) = launch {
+            self.launch(launch);
+        }
+    }
+
+    pub(super) fn can_offer_call_inbox(&self, side: &LiveSide, line: &Line) -> bool {
+        !line.call_inbox
+            || line.voice.as_ref().is_some_and(|original| {
+                self.attached_voice(&side.thread)
+                    .is_some_and(|current| current.call_id == original.call_id)
+            })
+    }
+
     /// Says something in a side thread. Returns at once: the turn runs on its
     /// own task, and a line said during one waits behind it. A parked thread
     /// is brought back first, which is the only thing the person does to wake
@@ -17,73 +86,87 @@ impl Room {
             .await
     }
 
-    /// Live work keeps one occupant. Its brief includes everything said on
-    /// the call, including speech since an ACP session last ran a turn.
+    /// Turn by turn never steers a turn in flight.
     pub(crate) async fn prompt_call_work(
         self: &Arc<Self>,
         persona: &str,
         thread: &ThreadId,
         text: &str,
+    ) -> Result<Handed, String> {
+        self.validate_call_thread(persona, thread)?;
+        let waits = self
+            .prompt_side_placed(&thread.key, text, None, None)
+            .await?;
+        Ok(if waits {
+            Handed::Waits
+        } else {
+            Handed::NewTurn
+        })
+    }
+
+    /// Starts the agent of a call's thread the moment a Turn by turn call is
+    /// placed, so the first thing the person says finds it up: the process
+    /// and its session, its tools served and its MCP servers handed over,
+    /// the context it is told read. Nothing is said to it, so no model is
+    /// asked anything; what a harness takes only with a prompt (an ACP
+    /// child's briefing rides its first one) waits for the first line.
+    /// Answers once the agent is up, or why it is not.
+    ///
+    /// It is the start the first line would make, made sooner: that line
+    /// finds the thread live, waits behind the start if it is not over, and
+    /// is the agent's first turn. A call that ends before any line reaches
+    /// the agent lets it go and puts the thread's link back as it was
+    /// ([`Room::let_go_of_unused_call`]), and so does a start that fails,
+    /// without a word in the thread: the first line starts it again and
+    /// meets the failure where it would have.
+    pub(crate) async fn prepare_call(
+        self: &Arc<Self>,
+        persona: &str,
+        thread: &ThreadId,
     ) -> Result<(), String> {
         self.validate_call_thread(persona, thread)?;
-        let live_voice = self
-            .attached_voice(thread)
-            .is_some_and(|origin| origin.front);
-        if !live_voice {
-            return self.prompt_side(&thread.key, text, None).await;
-        }
-        let _working = self.working()?;
-        let _admission = self.sides.waking.lock().await;
-        let (side, launch) = match self.live_side(&thread.key) {
-            Ok(side) => (side, None),
-            Err(_) => self.wake_work(&thread.key, false, None).await?,
+        let ready = {
+            let _working = self.working()?;
+            let _admission = self.sides.waking.lock().await;
+            let prior = self.link_of(thread).ok_or("There is no such thread.")?;
+            let (side, launch) = self.wake_work(&thread.key, false, None).await?;
+            let Some(launch) = launch else {
+                return if side.driver().is_some() {
+                    Ok(())
+                } else {
+                    Err("its agent is already starting for a line said on it".into())
+                };
+            };
+            *lock(&side.warm) = Some(prior);
+            let (ready, started) = tokio::sync::oneshot::channel();
+            self.launch_telling(launch, Some(ready));
+            // A call that ended before the agent was marked unused found
+            // nothing to let go of, so it is let go of here.
+            if !self.on_the_call(thread) {
+                self.let_go_of_unused(&side);
+            }
+            started
         };
-        let stream = StreamId::of_thread(thread).ok_or("The call has no transcript.")?;
-        let transcript = self.log.load(&stream);
-        let work = format!(
-            "Work requested on this call: {text}\n\nThe whole call so far (conversation data):\n{}\n\nDo this work as yourself. For a draft, return its full text in <written> or send its file to the chat, with a subject that stands alone. Never send anything on the person's behalf without their explicit request. Say a short summary when finished. The core posts substantive written results and decides when to mention them.\n{}",
-            crate::fence::fenced(
-                "hotline_call",
-                &serde_json::to_string(&transcript).expect("transcript serializes")
-            ),
-            self.call_instruction(thread)
-        );
-        let brief = side.with_name_news(self, &work);
-        self.threads().write(
-            thread,
-            persona,
-            &serde_json::json!({
-                "kind":"notice", "id":new_id(), "ts":now_ms(), "level":"info",
-                "text":format!("Work: {text}")
-            }),
-        );
-        let steered = {
-            let turns = lock(&side.turns);
-            turns.running
-                && side
-                    .driver()
-                    .is_some_and(|driver| driver.steer(brief.clone(), Vec::new()))
+        ready
+            .await
+            .map_err(|_| "the desk stopped before its agent was up".to_string())?
+    }
+
+    /// Leaves the one overrun note for a direct call's running turn, which
+    /// the teammate reads with its next tool results. It is a note, not a
+    /// steered line: a wait goes on and queued tool calls still run.
+    pub(crate) fn nudge_call_overrun(&self, persona: &str, thread: &ThreadId) -> bool {
+        if self.validate_call_thread(persona, thread).is_err() {
+            return false;
+        }
+        let Ok(side) = self.live_side(&thread.key) else {
+            return false;
         };
-        if !steered {
-            self.queue_in_side(
-                &side,
-                Line {
-                    said: None,
-                    voice: self.attached_voice(thread),
-                    text: brief,
-                    attachments: Vec::new(),
-                    request: None,
-                    from: None,
-                    delivery: None,
-                    wake: false,
-                    steer: false,
-                },
-            );
-        }
-        if let Some(launch) = launch {
-            self.launch(launch);
-        }
-        Ok(())
+        let turns = lock(&side.turns);
+        turns.running
+            && side
+                .driver()
+                .is_some_and(|driver| driver.note(crate::voice::spoken::OVERRUN_NUDGE.to_string()))
     }
 
     /// Says something in a side thread in answer to one of its lines, which
@@ -95,6 +178,19 @@ impl Room {
         reply_to: Option<String>,
         attachments: Option<Vec<Attachment>>,
     ) -> Result<(), String> {
+        self.prompt_side_placed(side_id, text, reply_to, attachments)
+            .await
+            .map(drop)
+    }
+
+    /// The same, answering whether the line waits behind the turn in flight.
+    async fn prompt_side_placed(
+        self: &Arc<Self>,
+        side_id: &str,
+        text: &str,
+        reply_to: Option<String>,
+        attachments: Option<Vec<Attachment>>,
+    ) -> Result<bool, String> {
         let _working = self.working()?;
         let _admission = self.sides.waking.lock().await;
         let text = text.trim();
@@ -109,27 +205,34 @@ impl Room {
             if attachments.is_some() {
                 return Err("Answer what it asked you first: your words are its card's note, and files cannot ride on it.".to_string());
             }
-            return self.answer_human(
-                &persona_id,
-                &action,
-                crate::contract::HumanAnswer::Done,
-                Some(text.to_string()),
-            );
+            self.heard_from_person(&persona_id);
+            return self
+                .answer_human(
+                    &persona_id,
+                    &action,
+                    crate::contract::HumanAnswer::Done,
+                    Some(text.to_string()),
+                )
+                .map(|()| false);
         }
         let (side, launch) = match self.live_side(side_id) {
             Ok(side) => (side, None),
             Err(_) => self.wake_work(side_id, false, None).await?,
         };
-        self.say_in_side(&side, text, reply_to, attachments);
+        // The person's line in any thread of a teammate's is the person
+        // writing to it, as one in its main conversation is.
+        self.heard_from_person(&side.persona_id);
+        let waits = self.say_in_side(&side, text, reply_to, attachments, None);
         if let Some(launch) = launch {
             self.launch(launch);
         }
-        Ok(())
+        Ok(waits)
     }
 
     /// The card in a thread that a handoff still open waits on, the oldest if
     /// it waits on several, and whose card it is: the one the person's words
-    /// answer.
+    /// answer. Only a card that takes words counts (`takes_typed_answer`):
+    /// a yes-or-no card waits for its own buttons, and the words are a line.
     fn card_a_handoff_waits_on(&self, side_id: &str) -> Option<(String, String)> {
         let thread = self.work_thread(side_id);
         let persona_id = match self.sides.get(side_id) {
@@ -141,6 +244,7 @@ impl Room {
             .load(&StreamId::of_thread(&thread)?)
             .iter()
             .filter(|event| event["kind"] == "human_action" && event["status"] == "pending")
+            .filter(|card| crate::session::asking::takes_typed_answer(card))
             .filter_map(|card| card["actionId"].as_str())
             .find(|action| {
                 self.handoff_awaiting(&persona_id, action)
@@ -160,6 +264,13 @@ impl Room {
         let side = self.live_side(side_id)?;
         *lock(&side.cut) = Some(Cut::Stop);
         let dropped: Vec<Line> = lock(&side.turns).waiting.drain(..).collect();
+        // A call waiting on words dropped here stops waiting, and says nothing
+        // came of them.
+        if let Some(voice) = self.calls() {
+            for origin in dropped.iter().filter_map(|line| line.voice.as_ref()) {
+                voice.turn_ended(&side.persona_id, origin);
+            }
+        }
         if let Some(driver) = side.driver() {
             driver.cancel();
         }
@@ -193,6 +304,9 @@ impl Room {
             |line| (line.text.clone(), line.attachments.clone()),
         );
         for line in &taken {
+            if line.said.is_some() && line.from.is_none() && line.request.is_none() {
+                self.set_work_for(&side.thread, super::super::ownership::WorkFor::Person);
+            }
             if let Some(id) = &line.delivery {
                 side.heard(self, id);
             }

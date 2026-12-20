@@ -10,6 +10,7 @@
 //! summary generation must not hold up disconnecting the microphone.
 
 use crate::call_room::CallRoom;
+use crate::heard::{Playback, Stop};
 use hotline_contract::End;
 use hotline_contract::VoiceEndReason;
 fn now_ms() -> i64 {
@@ -94,6 +95,11 @@ impl Record {
         self.line(&line);
     }
 
+    /// The teammate the call is to, unless it is to the desk.
+    pub(super) fn persona(&self) -> Option<&str> {
+        self.persona.as_deref()
+    }
+
     pub(super) fn line(&self, line: &Value) {
         self.room
             .call_said(&self.thread, self.persona.as_deref(), line);
@@ -101,7 +107,18 @@ impl Record {
 
     /// The call is over, for this reason.
     pub(super) fn ended(&self, reason: Option<VoiceEndReason>) {
+        self.detached();
+        self.queue_end(reason);
+    }
+
+    /// The turn the call's thread is running is caught as the call's last.
+    fn detached(&self) {
         self.room.call_detached(&self.thread);
+    }
+
+    /// The end is queued for the room, which asks then whether anyone is
+    /// still on the thread.
+    fn queue_end(&self, reason: Option<VoiceEndReason>) {
         let (end, outcome) = match reason {
             Some(VoiceEndReason::Client) | None => (End::Person, "Hung up"),
             Some(VoiceEndReason::Goodbye) => (End::Person, "Said goodbye"),
@@ -118,92 +135,104 @@ impl Record {
     }
 }
 
-/// Generated words are not proof of playback. Keep the interrupted line,
-/// without guessing a word boundary from elapsed audio time.
-#[derive(Default)]
-pub(super) struct SpeechLine {
-    id: String,
-    text: String,
-    cut: bool,
-    recorded: bool,
-    pub(super) pending: Option<String>,
+/// What a call's end has left to write on its thread, held apart from the
+/// call so that it is written with the call list let go of: the line its
+/// front was still saying and the turn it caught, then the end itself.
+pub(super) struct Closing {
+    record: Record,
+    line: Option<(String, String)>,
+    reason: VoiceEndReason,
 }
 
-impl SpeechLine {
-    pub(super) fn update(&mut self, id: &str, text: &str) {
-        if self.id != id {
-            self.id = id.into();
-            self.cut = false;
-            self.recorded = false;
+impl Closing {
+    /// The line the front was still saying, and the thread's running turn
+    /// caught as the call's last: written before a newer call is put in,
+    /// as they were when the call list was held, so the newer call's first
+    /// turn is never caught in its place.
+    pub(super) fn detach(&self) {
+        if let Some((id, text)) = &self.line {
+            self.record.said(Speaker::Voice, id, text);
         }
-        if self.text != text {
-            self.recorded = false;
-        }
-        self.text = text.into();
+        self.record.detached();
     }
 
-    pub(super) fn interrupt(&mut self, played_ms: Option<u32>) -> Option<Value> {
-        if self.cut || self.text.is_empty() {
-            return None;
-        }
-        self.cut = true;
-        let timing =
-            played_ms.map_or_else(String::new, |ms| format!(" Playback stopped at {ms} ms."));
-        let text = format!(
-            "Speech interrupted.{timing} The caller did not hear this line to the end: {}\nThe exact last word heard is unknown. Answer the caller's interruption; do not resume the unfinished speech.",
-            self.text
-        );
-        self.pending = Some(text.clone());
-        Some(
-            json!({"kind": "notice", "id": uuid::Uuid::new_v4().to_string(),
-            "ts": now_ms(), "level": "info", "text": text, "interrupted": true,
-            "speechId": self.id, "playedMs": played_ms}),
-        )
+    /// The front's line this end keeps, for a test.
+    #[cfg(feature = "test-support")]
+    pub(super) fn line(&self) -> Option<&(String, String)> {
+        self.line.as_ref()
+    }
+
+    /// The end itself: queued once the newer call is in the list, since the
+    /// room answers it by asking whether anyone is on the thread, and a
+    /// newer call on the same thread must be there to say yes.
+    pub(super) fn end(self) {
+        self.record.queue_end(Some(self.reason));
     }
 }
 
 impl super::Call {
     /// Finalize live text before a boundary; unchanged text is never appended twice.
     pub(super) fn keep_front_speech(&mut self) {
-        if self.front.is_some()
-            && !self.speech_line.recorded
-            && !self.speech_line.text.is_empty()
+        if self.record.is_none() {
+            return;
+        }
+        if let Some((id, text)) = self.front_speech_to_keep()
             && let Some(record) = &self.record
         {
-            record.said(Speaker::Voice, &self.speech_line.id, &self.speech_line.text);
-            self.conversation.remember(&self.speech_line.text);
-            self.speech_line.recorded = true;
+            record.said(Speaker::Voice, &id, &text);
         }
     }
 
-    pub(super) fn cut_speech(&mut self, played_ms: Option<u32>) {
+    /// The line a front is saying that its thread does not have yet, taken
+    /// as kept: remembered as said and marked as recorded.
+    fn front_speech_to_keep(&mut self) -> Option<(String, String)> {
+        // A call without a front keeps each line as it is said.
+        self.front.as_ref()?;
+        let line = self.speech_line.current_mut()?;
+        if line.recorded || line.text.is_empty() {
+            return None;
+        }
+        line.recorded = true;
+        let kept = (line.id.clone(), line.text.clone());
+        self.conversation.remember(&kept.1);
+        Some(kept)
+    }
+
+    /// Ends the call as [`super::Call::state`] does, but hands back what its
+    /// end writes on its thread instead of writing it, for a caller that
+    /// holds the call list ([`super::Calls::start_call`]).
+    pub(super) fn end_unwritten(&mut self, reason: VoiceEndReason) -> Option<Closing> {
+        if self.state == hotline_contract::VoiceState::Ended {
+            return None;
+        }
+        let line = self
+            .record
+            .is_some()
+            .then(|| self.front_speech_to_keep())
+            .flatten();
+        let record = self.record.take();
+        self.state(hotline_contract::VoiceState::Ended, Some(reason));
+        record.map(|record| Closing {
+            record,
+            line,
+            reason,
+        })
+    }
+
+    /// The call's speech was stopped: the cut notice, kept on its thread,
+    /// says what the caller heard of it ([`super::heard`]).
+    pub(super) fn cut_speech(&mut self, stop: Stop, playback: Playback) {
+        // A front's speech is one stream with no clips: a clip position
+        // names nothing in it.
+        let playback = match playback {
+            Playback::Clip(_) if self.front.is_some() => Playback::Unreported,
+            playback => playback,
+        };
         self.keep_front_speech();
-        if let Some(line) = self.speech_line.interrupt(played_ms)
+        if let Some(line) = self.speech_line.interrupt(stop, playback)
             && let Some(record) = &self.record
         {
             record.line(&line);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_cut_keeps_the_generated_line_without_claiming_it_was_heard() {
-        let mut line = SpeechLine::default();
-        line.update("reply", "First sentence. Unheard ending.");
-        let cut = line.interrupt(Some(420)).unwrap();
-        let _: hotline_contract::TranscriptEvent = serde_json::from_value(cut.clone()).unwrap();
-        assert_eq!(cut["speechId"], "reply");
-        assert_eq!(cut["playedMs"], 420);
-        assert_eq!(cut["interrupted"], true);
-        assert!(cut["text"].as_str().unwrap().contains("Unheard ending."));
-        assert!(line.pending.as_ref().unwrap().contains("do not resume"));
-        line.update("reply", "A late tail.");
-        assert!(line.interrupt(Some(0)).is_none());
-        line.update("next", "The new answer.");
-        assert!(line.interrupt(None).is_some());
     }
 }

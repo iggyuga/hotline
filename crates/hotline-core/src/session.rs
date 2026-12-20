@@ -40,31 +40,39 @@ mod call_files;
 mod chapters;
 mod computer;
 pub(crate) mod declared;
+pub(crate) mod desk_shell;
 mod dm;
 mod driver_info;
 pub(crate) mod exchanges;
 pub(crate) mod files;
 pub(crate) mod files_between;
 pub(crate) mod generate;
+pub(crate) mod grants;
 mod harness_updates;
 mod inbound;
+pub(crate) mod inbox;
 mod index;
 mod job_thread;
 pub(crate) mod jobs;
+mod loops;
 pub(crate) use hotline_room::tool_ledger as ledger;
 mod calls;
 mod lifecycle;
 mod links;
 pub(crate) mod look;
+mod marks;
 mod narration;
 pub(crate) mod new_teammate;
+pub(crate) mod ownership;
 mod pacing;
 mod peers;
 mod person_name;
 mod plan;
-mod post;
+pub(crate) mod post;
 mod preamble;
-pub(crate) use asides::{ASIDE_CHARS, Leaving};
+pub(crate) mod returns;
+pub(crate) use asides::ASIDE_CHARS;
+pub(crate) use asking::INBOUND_SOURCE_CARD;
 pub(crate) use post::{POST_CHARS, Post, SUBAGENT};
 pub(crate) use preamble::preamble;
 
@@ -86,12 +94,15 @@ mod cookie_asks;
 mod cookie_lends;
 mod cookie_offers;
 mod prompt;
+mod restored;
 pub(crate) mod runner;
 pub(crate) mod schedule;
 mod secret_uses;
 mod secrets;
+mod send_trace;
 mod sides;
 mod start;
+pub(crate) mod switch;
 pub(crate) use sides::{newest_line, preview_line};
 pub(crate) mod browser;
 mod browser_passkeys;
@@ -99,13 +110,18 @@ mod stopping;
 mod threads;
 mod turns;
 mod web_search;
+mod workspace_root;
 use chapters::sweep_idle_chapters;
 use computer::ComputerLinks;
 use driver_info::follow_model_changes;
 pub use hotline_room::provider_auth::ProviderAuth;
-use prompt::{PendingTool, stamped};
+use prompt::{NextChapter, PendingTool, stamped};
 use secrets::PasskeyArming;
 pub use stopping::Stopped;
+pub(crate) use workspace_root::{bound_identity, moved_folder, moved_workspace, root_opener};
+// What a session start does with a workspace, for the restore's tests.
+#[cfg(test)]
+pub(crate) use workspace_root::bind_root;
 
 pub use peers::TEAMMATE_MESSAGE_MAX;
 pub(crate) use schedule::{Brief, Ends, Report, Trigger};
@@ -176,7 +192,9 @@ const SWEEP_EVERY: Duration = Duration::from_secs(60);
 /// While a turn is running at the idle mark, look again after this long.
 const BUSY_RECHECK_MS: i64 = 10 * 60_000;
 
-/// How long a collaboration card waits for the person before it expires.
+/// How long a desk browser card waits for the person before it expires,
+/// and a collaboration request that is no inbox item. A held inbox item's
+/// card waits as long as the item is held.
 pub const HUMAN_DEADLINE: Duration = Duration::from_mins(10);
 
 /// How long a `request_human` card that delivers stays up unanswered before
@@ -225,6 +243,21 @@ pub trait ProviderKeys: Send + Sync {
     /// remains empty. Test doubles leave the map empty.
     fn account_models(&self) -> HashMap<String, Vec<String>> {
         HashMap::new()
+    }
+
+    /// The effort levels a model offers on the account its id names: what
+    /// that account's listing gave it, else the snapshot's. The desk reads
+    /// the kept listing each time (`Vault::efforts`); test doubles have no
+    /// listings, so the snapshot's.
+    fn efforts(&self, model_id: &str) -> Vec<String> {
+        crate::models::efforts(model_id)
+    }
+
+    /// The speed tiers besides Standard a model offers on the account its
+    /// id names, by the ids a request sends: what that account's listing
+    /// gave it (`Vault::tiers`). Test doubles have no listings, so none.
+    fn tiers(&self, _model_id: &str) -> Vec<String> {
+        Vec::new()
     }
 
     /// The API key saved for each web search provider that has one. The desk
@@ -296,14 +329,17 @@ pub(crate) fn account_keys(
 #[async_trait]
 pub trait Agents: Send + Sync {
     /// A teammate's agent, chosen by the backend its record names, told the
-    /// preamble, seeded with what has been said in the chapter it is joining,
-    /// and given that teammate's own tools over its conversation. A backend
+    /// preamble (of which `standing` is the part that does not describe the
+    /// moment it was built: see `ChildAgent::with_standing`), seeded with
+    /// what has been said in the chapter it is joining, and given that
+    /// teammate's own tools over its conversation. A backend
     /// this desk cannot run is refused here, in a sentence naming what is
     /// missing.
     fn agent(
         &self,
         persona: &Persona,
         preamble: String,
+        standing: String,
         said: Vec<Said>,
         tools: TeammateTools,
         extra_mcp: Vec<mcp::McpServer>,
@@ -387,6 +423,7 @@ impl Agents for DeskAgents {
         &self,
         persona: &Persona,
         preamble: String,
+        standing: String,
         said: Vec<Said>,
         tools: TeammateTools,
         extra_mcp: Vec<mcp::McpServer>,
@@ -404,10 +441,14 @@ impl Agents for DeskAgents {
                 self.keys.clone(),
                 preamble,
                 said,
-                self.root.join("tool-output").join(&persona.id),
+                crate::paths::tool_output_dir(&self.root, &persona.id),
                 tools,
             )
-            .with_mcp(grant.servers, grant.missing);
+            .with_mcp(grant.servers, grant.missing)
+            .with_rounds(crate::driver::rig::rounds::Log::new(
+                crate::paths::rounds_log(&self.root),
+                persona.id.clone(),
+            ));
             let driver = match &self.mcp_vault {
                 Some(vault) => driver.with_mcp_vault(vault.clone()),
                 None => driver,
@@ -427,6 +468,7 @@ impl Agents for DeskAgents {
             preamble,
             tools,
         )
+        .with_standing(standing)
         .with_history(said)
         .with_mcp(grant.servers, grant.missing)
         .with_bounds(self.acp_bounds);
@@ -492,9 +534,11 @@ pub fn idle_info(persona_id: &str) -> SessionInfo {
         },
         error: None,
         awaiting_subagents: false,
+        quiet_inbox: false,
         processes: Vec::new(),
         plan_usage: None,
         browser: None,
+        agent_switch: None,
     }
 }
 
@@ -519,9 +563,17 @@ struct Session {
     /// An MCP sign-in completed while this session ran, and it is rebuilt to
     /// connect with it once its turn is over.
     rebuild_for_sign_in: std::sync::atomic::AtomicBool,
+    /// Set while a turn runs on after this session's chapter moved on: the
+    /// chapter's swap is owed once the turn is over, and what the session it
+    /// brings up is to hear waits here (`session/prompt.rs`). Lines held here
+    /// when the session is then revoked go with it unanswered, as its queue does.
+    next_chapter: Mutex<Option<NextChapter>>,
     /// The person's Stop or Interrupt of the turn in flight, which decides
     /// what becomes of a colleague's question it was answering.
     cut: Mutex<Option<exchanges::Cut>>,
+    /// Whether the turn that ended last may be followed by one quiet wake
+    /// for the inbox items the teammate set aside (`session/inbox/pick_up.rs`).
+    pick_up: Mutex<inbox::PickUp>,
     input_ready: Notify,
     /// The message the next user line answers.
     pending_reply: Mutex<Option<Mark<String>>>,
@@ -541,6 +593,11 @@ struct Session {
     /// before it read it is the one case a read tick would lie about.
     unread: Mutex<Vec<String>>,
     voice_origin: Mutex<Option<crate::voice::Origin>>,
+    /// On a turn said on a live call, its latest reply (event id and whole
+    /// text), said on the call once the turn ends or waits on its helpers:
+    /// the front already acknowledged the request, so what the turn says on
+    /// its way is not said again ([`Room::say_live_reply`]).
+    live_reply: Mutex<Option<(String, String)>>,
     dispatched_deliveries: Mutex<std::collections::HashSet<String>>,
     /// The turn's latest reply, which goes to the phone when the turn ends:
     /// a chatty turn is one notification, not one per bubble.
@@ -605,6 +662,9 @@ struct Sending {
     shown: String,
     wire: Wired,
     attachments: Option<Vec<Attachment>>,
+    /// The inbox item the person's line follows up on, which its bubble
+    /// quotes.
+    about_item: Option<String>,
 }
 
 /// One line as a driver takes it: the words, and the files handed over with
@@ -636,8 +696,29 @@ struct Wired {
     /// The line only wakes the agent to hear the asides left for it, and is
     /// skipped at the door when a turn before it has heard them.
     wake: bool,
+    /// The line is Hotline's word that work came back, or that something is
+    /// waiting to be heard: a command that ended, a line that only wakes the
+    /// teammate, a thread's post. Nobody waits on its reply, so the turn it
+    /// begins hears what came back with the facts of the moment
+    /// ([`returns`]) and may end with nothing said.
+    back: bool,
+    work_for: ownership::WorkFor,
+    starter: returns::Starter<'static>,
+    /// The turn this line begins is quiet: the inbox woke the main
+    /// conversation, so nobody reads its words and only `post_to_chat`
+    /// reaches the person ([`post`]).
+    quiet: bool,
+    /// The line offers again the items the teammate set aside, once its
+    /// main conversation went idle ([`inbox::PickUp`]): the turn it begins
+    /// is followed by no other such line, whatever it leaves open.
+    pick_up: bool,
+    /// The inbox items a pick-up's line offers, by id: what woke its turn.
+    woke: Vec<String>,
     /// The colleague's question this line's turn answers.
     request: Option<turns::RequestLine>,
+    /// The person's own typed line, and whether it is only emoji: the turn
+    /// it begins, or joins, is told so in a line of Hotline's ([`marks`]).
+    person: Option<marks::Person>,
 }
 
 /// The call a queued line came from, if it came from one: the thread it says
@@ -664,7 +745,23 @@ impl Wired {
             unprompted: None,
             retry: false,
             wake: false,
+            back: false,
+            work_for: ownership::WorkFor::Person,
+            starter: returns::Starter::Person,
+            quiet: false,
+            pick_up: false,
+            woke: Vec::new(),
             request: None,
+            person: None,
+        }
+    }
+
+    /// Hotline's word that work came back ([`Wired::back`]).
+    fn back(text: impl Into<String>) -> Self {
+        Self {
+            back: true,
+            starter: returns::Starter::Helpers,
+            ..Self::words(text)
         }
     }
 
@@ -690,6 +787,16 @@ pub struct Room {
     spending: crate::spending::SpendLedger,
     #[cfg(test)]
     image_generators: Mutex<Option<crate::imagegen::ImageSet>>,
+    /// Where a test holds an owed chapter swap after its look and before its
+    /// swap: a permit on the first says it got there, one on the second lets it on.
+    #[cfg(test)]
+    owed_swap_hold: Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
+    /// Where a test holds a `send` after its files are staged and before
+    /// its items are delivered: a permit on the first says it got there,
+    /// one on the second lets it on (`session/inbox.rs`).
+    #[cfg(test)]
+    pub(crate) staged_hold:
+        Mutex<Option<(Arc<tokio::sync::Semaphore>, Arc<tokio::sync::Semaphore>)>>,
     /// Where a test points web search: mock servers on localhost.
     #[cfg(test)]
     web_search_endpoints: Mutex<Option<crate::websearch::Endpoints>>,
@@ -732,6 +839,17 @@ pub struct Room {
     /// stop afterwards. The gate is per teammate because a teammate is what is
     /// being started; two teammates starting together is not a race.
     starts: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Teammates a reattach is bringing back up, until that start settles.
+    /// A start that a later policy change revokes leaves its mark, so the
+    /// reattach that change queues starts the teammate again instead of
+    /// finding nothing running and leaving it stopped; the person's stop
+    /// takes the mark away (`session/start.rs`).
+    restarts_owed: Mutex<HashSet<String>>,
+    /// Each teammate's move to another agent on its way, or the last one
+    /// that did not land (`session/switch.rs`), and the tokens that tell a
+    /// later switch from an earlier one. The running desk's alone.
+    agent_switches: Mutex<HashMap<String, switch::Switch>>,
+    switch_tokens: std::sync::atomic::AtomicU64,
     info_changes: broadcast::Sender<SessionInfo>,
     /// Teammates whose picture is being drawn right now. Not session state:
     /// a picture is drawn whether or not a session is running, and nothing
@@ -774,6 +892,67 @@ pub struct Room {
     /// hour is counted and one more aside kept, or a wake counted on its
     /// brake (`session/inbound.rs`).
     asides_lock: Mutex<()>,
+    /// Held while an inbox item is read and written again, so two changes
+    /// to one item never lose each other (`session/inbox.rs`).
+    inbox_lock: Mutex<()>,
+    /// The held inbox items a task waits on the person's card for. The
+    /// start's recovery waits on each held item it finds, and a second wait
+    /// on one would find the first card up and drop the item.
+    held_awaited: Mutex<std::collections::HashSet<String>>,
+    /// Held while a linked desk's item is checked at the door and kept, so
+    /// the same item delivered twice at once is kept once and a desk's caps
+    /// are counted against what is kept (`inbox/across.rs`). Also taken by
+    /// the person's switch for a desk and by the link's end, so an item
+    /// checked at the door is settled before either; taken before every
+    /// lock the `send` it runs takes, and the end's own:
+    /// `linked_door -> inbox_lock`, `linked_door -> exchange_lock`, and
+    /// `linked_door -> policy_updates` (the end forgets that desk's grants
+    /// with the door held). Nothing takes the door under the policy lock.
+    linked_door: TokioMutex<()>,
+    /// Wakes the held items from linked desks that wait without a card,
+    /// messages from their desk being off or its three cards up: the switch
+    /// turned on, or one of them answered (`inbox/held.rs`).
+    linked_wake: tokio::sync::Notify,
+    /// The linked desks whose waiting items and owed receipts a task is
+    /// sending now, each with whether it is to look again when it is done
+    /// (`inbox/across.rs`). Held only to read and change the map.
+    forwarding: Mutex<HashMap<String, bool>>,
+    /// Held while a piece of a file fetched from a linked desk is checked
+    /// against its item and written, and while what was fetched for an item
+    /// is let go of, so a pause, an unlink or a close never leaves a piece
+    /// written after it (`inbox/fetch.rs`). Taken last: `inbox_lock ->
+    /// fetch_files`, and nothing is taken while it is held.
+    fetch_files: Mutex<()>,
+    /// Serializes reads and appends to a teammate's open-loop stream (`session/loops.rs`).
+    loops_lock: Mutex<()>,
+    /// The threads waiting out the inbox's gather delay, by teammate and
+    /// thread, so items that land together wake a thread once. A DM gather
+    /// holds the receiver's authority until it wakes, not across a Stop.
+    inbox_gathers: Mutex<HashMap<String, Option<Arc<CapabilityLease>>>>,
+    /// The quiet turns each teammate's main conversation began in the last
+    /// hour, by teammate, for its hourly limit (`session/inbox/limit.rs`).
+    quiet_turns: Mutex<HashMap<String, inbox::QuietTurns>>,
+    /// One rewrite of a person's line in a main conversation at a time: its
+    /// read receipt and the teammate's reaction each write the line again
+    /// from its newest version, so neither drops the other's
+    /// ([`Room::mark_read`], [`Room::react`]).
+    person_lines: Mutex<()>,
+    /// How long a test's pick-up waits in place of the gather delay, so a
+    /// test can act inside the wait (`session/inbox/pick_up.rs`).
+    #[cfg(test)]
+    pick_up_delay: Mutex<Option<std::time::Duration>>,
+    /// How many times a held item's task has asked for its card, so a test
+    /// can tell waiting from polling (`session/inbox/held.rs`).
+    #[cfg(test)]
+    held_tries: std::sync::atomic::AtomicUsize,
+    /// Whether the inbox's start has run (`session/inbox/clock.rs`): what
+    /// expired while the desk was closed, what was set aside offered once,
+    /// and the clock started. Once per room.
+    inbox_started: std::sync::atomic::AtomicBool,
+    /// When the inbox's clock last looked, and since when it has looked
+    /// without a gap: the desk started or woke then (`inbox/clock.rs`).
+    inbox_looked: std::sync::atomic::AtomicI64,
+    inbox_listening: std::sync::atomic::AtomicI64,
     exchange_workers: Mutex<std::collections::HashSet<String>>,
     exchange_leases: Mutex<HashMap<String, (CapabilityLease, CapabilityLease)>>,
     /// Requests being taken up on a task of their own, by id: each may wait
@@ -792,10 +971,19 @@ pub struct Room {
     /// Where the secrets a computer is granted are read from, on their way
     /// to it. A room without one — a test's — grants none.
     vault: Option<Arc<Vault>>,
+    /// What each teammate's desk shell is handed of its grants, and the key
+    /// proxy its confined commands use a protected key through.
+    desk_shell: desk_shell::DeskShell,
     /// The passkey each teammate's computer is armed to make, by teammate:
     /// the name it will be stored under and the site, until the poll that
     /// finds it made, a cancel, or the computer's own ten minutes run out.
     passkey_armings: Mutex<HashMap<String, PasskeyArming>>,
+    /// How far a test has moved the passkey armings' clock on.
+    #[cfg(test)]
+    passkey_clock_ahead: std::sync::atomic::AtomicI64,
+    /// What handing a computer its secrets said, for a test to read.
+    #[cfg(test)]
+    pub(crate) secret_notices: Mutex<Vec<String>>,
     #[cfg(test)]
     pub(crate) cookie_candidates: Mutex<Vec<crate::computer::cookies::Candidate>>,
     #[cfg(test)]
@@ -808,6 +996,14 @@ pub struct Room {
     /// Serializes policy changes across sockets, including the interval from
     /// capability invalidation through the durable append and reattach.
     policy_updates: Arc<TokioMutex<()>>,
+    /// A teammate's agent session ids to remember or forget, written in
+    /// order, each under the policy lock ([`Room::checkpoint`]).
+    checkpoints: tokio::sync::mpsc::UnboundedSender<CheckpointWrite>,
+    /// How many times each teammate's checkpoint has been set by its
+    /// chapters, a close's clear or a resume's pointing back, each under the
+    /// policy lock. A "remember" queued before one of those is dropped
+    /// ([`write_checkpoints`]): it is the closed chapter's session.
+    checkpoint_epochs: Mutex<HashMap<String, u64>>,
     /// Work holds a read lease; an installer can pause an idle room atomically.
     activity: Arc<tokio::sync::RwLock<()>>,
     /// Set once the desk is stopping for a restart: new work is refused while
@@ -828,6 +1024,10 @@ pub struct Room {
     /// Until when an ask-me key may fill on a site without asking again,
     /// by teammate, key and site.
     browser_key_allows: Mutex<HashMap<(String, String, String), i64>>,
+    /// The teammates whose desk browser had a password or code typed and
+    /// has not loaded another page since, with the address it was typed on:
+    /// nothing of the page is read or pictured for them until it has.
+    browser_withheld: Mutex<HashMap<String, String>>,
     /// A page's request to make a passkey in a teammate's desk browser,
     /// waiting for the person's answer on its card, by teammate
     /// (`session/browser_passkeys.rs`).
@@ -879,12 +1079,15 @@ impl Room {
         )
     }
 
-    /// The production room passes its protected vault to both drivers. Tests
-    /// use new or with_agents and therefore keep their in-memory seams.
+    /// The production room passes its protected vault to both drivers, and
+    /// the store the desk was opened with to its computers, which keep each
+    /// one's attest key there. Tests use new or with_agents and therefore
+    /// keep their in-memory seams.
     pub(crate) fn new_with_mcp(
         log: Log,
         keys: Arc<dyn ProviderKeys>,
         vault: Arc<Vault>,
+        store: Arc<dyn crate::credentials::SecretStore>,
         acp_bounds: acp::Bounds,
     ) -> Arc<Self> {
         let agents = Arc::new(DeskAgents {
@@ -894,7 +1097,13 @@ impl Room {
             mcp_vault: Some(vault.clone()),
             acp_bounds,
         });
-        Self::with_agents_computers_and_vault(log, keys, agents, Computer::new(), Some(vault))
+        Self::with_agents_computers_and_vault(
+            log,
+            keys,
+            agents,
+            Computer::new().with_store(store),
+            Some(vault),
+        )
     }
 
     /// The room, on an agent seam a test can script. [`Room::new`] is this on
@@ -934,10 +1143,15 @@ impl Room {
             }
         };
         let plans = plan::Plans::load(log.root());
+        let (checkpoints, checkpoint_writes) = tokio::sync::mpsc::unbounded_channel();
         let room = Arc::new(Self {
             spending: crate::spending::SpendLedger::new(log.root().to_path_buf()),
             #[cfg(test)]
             image_generators: Mutex::new(None),
+            #[cfg(test)]
+            owed_swap_hold: Mutex::new(None),
+            #[cfg(test)]
+            staged_hold: Mutex::new(None),
             #[cfg(test)]
             web_search_endpoints: Mutex::new(None),
             web_search_state: Arc::default(),
@@ -954,6 +1168,9 @@ impl Room {
             pending_file: Mutex::new(()),
             resting: Mutex::new(HashMap::new()),
             starts: Mutex::new(HashMap::new()),
+            restarts_owed: Mutex::new(HashSet::new()),
+            agent_switches: Mutex::new(HashMap::new()),
+            switch_tokens: std::sync::atomic::AtomicU64::new(0),
             computer_links: ComputerLinks::default(),
             info_changes: broadcast::channel(BROADCAST_DEPTH).0,
             drawing: Mutex::new(HashSet::new()),
@@ -971,6 +1188,23 @@ impl Room {
             links: Arc::default(),
             exchange_lock: Mutex::new(()),
             asides_lock: Mutex::new(()),
+            inbox_lock: Mutex::new(()),
+            held_awaited: Mutex::default(),
+            linked_door: TokioMutex::new(()),
+            linked_wake: tokio::sync::Notify::new(),
+            forwarding: Mutex::default(),
+            fetch_files: Mutex::new(()),
+            loops_lock: Mutex::new(()),
+            inbox_gathers: Mutex::default(),
+            quiet_turns: Mutex::default(),
+            person_lines: Mutex::default(),
+            #[cfg(test)]
+            pick_up_delay: Mutex::new(None),
+            #[cfg(test)]
+            held_tries: std::sync::atomic::AtomicUsize::new(0),
+            inbox_started: std::sync::atomic::AtomicBool::new(false),
+            inbox_looked: std::sync::atomic::AtomicI64::new(0),
+            inbox_listening: std::sync::atomic::AtomicI64::new(0),
             exchange_workers: Mutex::new(HashSet::default()),
             exchange_leases: Mutex::new(HashMap::default()),
             exchange_admitting: Mutex::new(HashSet::default()),
@@ -979,7 +1213,12 @@ impl Room {
             computers,
             harness_updates: Arc::default(),
             vault,
+            desk_shell: desk_shell::DeskShell::default(),
             passkey_armings: Mutex::new(HashMap::new()),
+            #[cfg(test)]
+            passkey_clock_ahead: std::sync::atomic::AtomicI64::new(0),
+            #[cfg(test)]
+            secret_notices: Mutex::default(),
             secret_uses: Mutex::default(),
             #[cfg(test)]
             cookie_candidates: Mutex::default(),
@@ -988,6 +1227,8 @@ impl Room {
             cookie_lending: cookie_lends::Lending::default(),
             captures: Mutex::new(HashMap::new()),
             policy_updates: Arc::new(TokioMutex::new(())),
+            checkpoints,
+            checkpoint_epochs: Mutex::default(),
             activity: Arc::new(tokio::sync::RwLock::new(())),
             closing: std::sync::atomic::AtomicBool::new(false),
             plans,
@@ -996,9 +1237,28 @@ impl Room {
             browser_waits: Mutex::default(),
             browser_views: Mutex::default(),
             browser_key_allows: Mutex::default(),
+            browser_withheld: Mutex::default(),
             browser_passkey_asks: Mutex::default(),
         });
         *lock(&room.me) = Arc::downgrade(&room);
+        write_checkpoints(Arc::downgrade(&room), checkpoint_writes);
+        // A desk from before footings has its Always records settled before
+        // anything reads them. Nothing else runs yet, so the lock is free.
+        match room.policy_updates.try_lock() {
+            Ok(_held) => {
+                if let Err(error) = consent::upgrade(&room.log) {
+                    eprintln!("The Always records were not settled: {error}");
+                }
+            }
+            // Cannot happen while nothing else runs; if it ever does, the
+            // old lists stay in the raw records and the next start settles
+            // them, and meanwhile a record without footings is in force
+            // nowhere, so each sender asks once.
+            Err(_) => eprintln!(
+                "The Always records were not settled at this start: the policy lock was held. The next start settles them."
+            ),
+        }
+        room.settle_secret_grants();
         room.settle();
         secret_uses::watch(Arc::downgrade(&room));
         cookie_lends::start(&room);
@@ -1038,8 +1298,11 @@ impl Room {
     /// chapter handoff is running. Dropping the lease resumes the room after
     /// a failed installation; scheduled jobs remain on disk throughout.
     pub fn prepare_restart(&self) -> Result<tokio::sync::OwnedRwLockWriteGuard<()>, String> {
-        let held = self.activity.clone().try_write_owned()
-            .map_err(|_| "Teammates are still working. Wait for them to finish or stop their turns, then try again.".to_string())?;
+        let held = self
+            .activity
+            .clone()
+            .try_write_owned()
+            .map_err(|_| crate::desk::TEAMMATES_WORKING.to_string())?;
         self.log
             .sync(&StreamId::Room)
             .map_err(|error| error.to_string())?;
@@ -1098,6 +1361,13 @@ impl Room {
         self.session(persona_id)?.driver.auth_cancel(id)
     }
 
+    /// The mode the teammate's running process was started in, when it was
+    /// started in one ([`crate::driver::Driver::launched_mode`]).
+    pub fn launched_mode(&self, persona_id: &str) -> Option<String> {
+        let session = lock(&self.sessions).get(persona_id).cloned()?;
+        session.driver.launched_mode()
+    }
+
     /// What the teammate's session is doing. A teammate with no session is
     /// idle, which is a state and not an absence.
     pub fn info(&self, persona_id: &str) -> SessionInfo {
@@ -1115,15 +1385,23 @@ impl Room {
             info.processes.extend(processes.listed());
         }
         info.browser = self.browser_view(persona_id);
+        info.agent_switch = self.agent_switch_view(persona_id);
         info
     }
 
     /// Records and pushes what an absent teammate is doing. The caller holds
     /// `lifecycle` and has seen no session for it in `sessions`.
-    pub(super) fn rest_as(&self, persona_id: &str, state: SessionState, error: Option<String>) {
+    pub(super) fn rest_as(
+        &self,
+        persona_id: &str,
+        state: SessionState,
+        error: Option<String>,
+        quiet_inbox: bool,
+    ) {
         let mut info = idle_info(persona_id);
         info.state = state;
         info.error = error;
+        info.quiet_inbox = quiet_inbox;
         let mut resting = lock(&self.resting);
         if resting.get(persona_id) == Some(&info) {
             return;
@@ -1244,7 +1522,7 @@ impl Room {
         let name = self
             .persona(&session.persona_id)
             .map_or_else(|_| "Hotline".to_string(), |persona| persona.name);
-        if let Some(voice) = lock(&self.voice).upgrade()
+        if let Some(voice) = self.calls()
             && voice.delivery(
                 &session.persona_id,
                 &event_id,
@@ -1277,7 +1555,7 @@ impl Room {
             .persona(&session.persona_id)
             .map_or_else(|_| "Hotline".to_string(), |persona| persona.name);
         let origin = lock(&session.voice_origin).clone();
-        let said_on_a_call = lock(&self.voice).upgrade().is_some_and(|voice| {
+        let said_on_a_call = self.calls().is_some_and(|voice| {
             voice.delivery(
                 &session.persona_id,
                 &event_id,
@@ -1302,6 +1580,17 @@ impl Room {
         self.push.set_voice(voice);
     }
 
+    /// The desk's calls, while it has them: the one way the room reads its
+    /// `voice` slot. The slot's lock is let go as this returns, before
+    /// anything is asked of the calls. The calls write to the room with
+    /// their call list held (a line said on a call is kept as it is said),
+    /// and any write to the room may read this slot; a caller that held the
+    /// slot while asking the calls could leave the two waiting on each other
+    /// for good.
+    pub(crate) fn calls(&self) -> Option<Arc<crate::voice::Calls>> {
+        lock(&self.voice).upgrade()
+    }
+
     /// Keeps `spoken` as what a call to the teammate said for its reply
     /// `event_id`, on the reply's first bubble: the call assistant's rewrite
     /// of a reply that wrote no spoken version ([`crate::voice::spoken`]).
@@ -1318,6 +1607,38 @@ impl Room {
         let mut reply = reply.clone();
         reply["spoken"] = Value::from(spoken);
         self.write_value(persona_id, &reply);
+        true
+    }
+
+    /// A result posted quiet as `event_id` to be said on a live call that
+    /// was not said there: the post is made loud and pushed, as one posted
+    /// with no call is ([`Room::post`]). Once: a post already loud is left as
+    /// it is, so the call dropping it and the post finding the call gone do
+    /// not push it twice. Says whether the post was found.
+    pub(crate) fn posted_unsaid(&self, persona_id: &str, event_id: &str) -> bool {
+        static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+        let _one = lock(&ONE_AT_A_TIME);
+        let tape = self.tape(persona_id);
+        let Some(post) = tape
+            .iter()
+            .rev()
+            .find(|event| event["id"] == event_id && event["kind"] == "agent")
+        else {
+            return false;
+        };
+        if post["silent"] != true {
+            return true;
+        }
+        let mut post = post.clone();
+        if let Some(fields) = post.as_object_mut() {
+            fields.remove("silent");
+        }
+        self.write_value(persona_id, &post);
+        let name = self
+            .persona(persona_id)
+            .map_or_else(|_| "Hotline".to_string(), |persona| persona.name);
+        self.push
+            .notify(&name, &crate::sent::message_text(&post), persona_id, None);
         true
     }
 
@@ -1344,6 +1665,12 @@ impl Room {
     /// agents issue an id they cannot reopen until a prompt has committed —
     /// and a checkpoint that fails to load is a teammate that starts cold
     /// believing it did not have to.
+    ///
+    /// The write is the teammate's whole record, so it is queued for the
+    /// policy lock that every other write of it holds: a record read before
+    /// a Revoke, a narrowing or a grant and appended after would put back
+    /// what that change took away. The lifecycle lock is held here, which
+    /// must never wait on the policy lock.
     fn checkpoint(&self, session: &Session) {
         let _lifecycle = lock(&self.lifecycle);
         if !session.capability.is_current() {
@@ -1352,22 +1679,57 @@ impl Room {
         let Some(session_id) = lock(&session.pending_checkpoint).take() else {
             return;
         };
-        if let Err(error) = room::checkpoint_session(
-            &self.log,
+        self.write_checkpoint(self.checkpoint_write(
             &session.persona_id,
             &session.backend_id,
-            &session_id,
-        ) {
-            eprintln!(
-                "the session for {} was not remembered: {error}",
-                session.persona_id
-            );
-        }
+            Some(session_id.clone()),
+        ));
         // The marker keeps the id, which is what makes reopening this
         // chapter possible later. The persona record is what the next
         // start will find; the marker is what a resume points that record
         // back at.
         self.stamp_chapter_session(&session.persona_id, &session_id);
+    }
+
+    /// A checkpoint write for the teammate's checkpoint as its chapters
+    /// have set it now: a "remember" made here is dropped if a chapter
+    /// sets it again before the write.
+    pub(super) fn checkpoint_write(
+        &self,
+        persona_id: &str,
+        backend_id: &str,
+        remember: Option<String>,
+    ) -> CheckpointWrite {
+        CheckpointWrite {
+            persona_id: persona_id.to_string(),
+            backend_id: backend_id.to_string(),
+            remember,
+            epoch: self.checkpoint_epoch(persona_id),
+        }
+    }
+
+    fn checkpoint_epoch(&self, persona_id: &str) -> u64 {
+        lock(&self.checkpoint_epochs)
+            .get(persona_id)
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// A chapter sets the teammate's checkpoint, by a close's clear or a
+    /// resume's pointing back; the caller holds the policy lock and writes
+    /// it next. Every "remember" queued before this is the session of the
+    /// chapter that ended, and is dropped.
+    pub(super) fn chapter_sets_checkpoint(&self, persona_id: &str) {
+        let mut epochs = lock(&self.checkpoint_epochs);
+        let epoch = epochs.entry(persona_id.to_string()).or_default();
+        *epoch = epoch.wrapping_add(1);
+    }
+
+    /// Queues a checkpoint write for [`write_checkpoints`].
+    pub(super) fn write_checkpoint(&self, write: CheckpointWrite) {
+        if self.checkpoints.send(write).is_err() {
+            eprintln!("a checkpoint was not written: the room is closing");
+        }
     }
 
     /// Writes the agent's session id onto the open chapter marker, so a
@@ -1474,7 +1836,7 @@ impl Room {
         }
         self.index(persona_id, event);
         if persona_id != "voice-dispatcher"
-            && let Some(voice) = lock(&self.voice).upgrade()
+            && let Some(voice) = self.calls()
         {
             voice.card(persona_id, event);
         }
@@ -1493,7 +1855,7 @@ impl Room {
         }
     }
 
-    fn set_state(&self, session: &Arc<Session>, state: SessionState) {
+    fn set_state(&self, session: &Arc<Session>, state: SessionState, quiet_inbox: bool) {
         let _lifecycle = lock(&self.lifecycle);
         if !session.capability.is_current()
             || !lock(&self.sessions)
@@ -1503,9 +1865,15 @@ impl Room {
         {
             return;
         }
+        let quiet_inbox = quiet_inbox
+            && !lock(&session.turns)
+                .waiting
+                .iter()
+                .any(|line| line.person.is_some());
         let info = {
             let mut info = lock(&session.info);
             info.state = state;
+            info.quiet_inbox = quiet_inbox;
             // A turn beginning or ending is the end of any wait on subagents.
             info.awaiting_subagents = false;
             info.clone()
@@ -1662,7 +2030,7 @@ async fn open_in_browser(link: &str, named: Option<&str>) -> Result<String, Stri
     let mut installed = WebBrowsers::default();
     #[cfg(target_os = "macos")]
     let mut command = {
-        let mut command = tokio::process::Command::new("open");
+        let mut command = crate::process::command("open");
         if let Some(name) = named {
             installed = web_browsers().await;
             let app = pick_browser(name, &installed.all).ok_or_else(|| {
@@ -1689,19 +2057,17 @@ async fn open_in_browser(link: &str, named: Option<&str>) -> Result<String, Stri
     #[cfg(target_os = "windows")]
     let mut command = {
         // Not `cmd /c start`: cmd would read a link's `&` as its own.
-        let mut command = tokio::process::Command::new("rundll32");
+        let mut command = crate::process::command("rundll32");
         command.arg("url.dll,FileProtocolHandler");
         command
     };
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    let mut command = tokio::process::Command::new("xdg-open");
+    let mut command = crate::process::command("xdg-open");
     command
         .arg(link)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    #[cfg(windows)]
-    crate::process_windows::quiet(&mut command);
     let status = tokio::time::timeout(Duration::from_secs(10), command.status())
         .await
         .map_err(|_| "The browser did not answer in time.".to_string())?
@@ -1728,6 +2094,10 @@ struct WebBrowsers {
 }
 
 #[cfg(target_os = "macos")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "macOS only: no console window to keep off"
+)]
 async fn web_browsers() -> WebBrowsers {
     const ASK: &str = "ObjC.import('AppKit'); const u = $.NSURL.URLWithString('https://example.com'); const all = $.NSWorkspace.sharedWorkspace.URLsForApplicationsToOpenURL(u); const out = []; for (let i = 0; i < all.count; i++) out.push(all.objectAtIndex(i).path.js); JSON.stringify(out)";
     let asked = tokio::time::timeout(
@@ -1896,4 +2266,57 @@ impl Drop for Drawing<'_> {
             .info_changes
             .send(self.room.info(&self.persona_id));
     }
+}
+
+/// One change to a teammate's remembered agent sessions: the id to
+/// remember, or none to forget the backend's, and the teammate's checkpoint
+/// epoch when it was queued ([`Room::checkpoint_write`]).
+pub(super) struct CheckpointWrite {
+    pub(super) persona_id: String,
+    pub(super) backend_id: String,
+    pub(super) remember: Option<String>,
+    pub(super) epoch: u64,
+}
+
+/// Writes the queued checkpoints in the order they came, each under the
+/// policy lock, so none rewrites a teammate's record between another
+/// writer's read of it and its append. A "remember" queued before a chapter
+/// set the checkpoint since ([`Room::chapter_sets_checkpoint`]) is dropped:
+/// written after a close's clear, it would put the closed chapter's session
+/// back for the next chapter to reopen.
+fn write_checkpoints(
+    room: Weak<Room>,
+    mut writes: tokio::sync::mpsc::UnboundedReceiver<CheckpointWrite>,
+) {
+    tokio::spawn(async move {
+        while let Some(write) = writes.recv().await {
+            let Some(room) = room.upgrade() else {
+                return;
+            };
+            let policy = room.policy_update_lock();
+            let _held = policy.lock().await;
+            if write.remember.is_some() && write.epoch != room.checkpoint_epoch(&write.persona_id) {
+                eprintln!(
+                    "a session for {} was not remembered: its chapter has ended since",
+                    write.persona_id
+                );
+                continue;
+            }
+            let written = match &write.remember {
+                Some(session_id) => room::checkpoint_session(
+                    &room.log,
+                    &write.persona_id,
+                    &write.backend_id,
+                    session_id,
+                ),
+                None => room::clear_checkpoint(&room.log, &write.persona_id, &write.backend_id),
+            };
+            if let Err(error) = written {
+                eprintln!(
+                    "the session for {} was not remembered: {error}",
+                    write.persona_id
+                );
+            }
+        }
+    });
 }

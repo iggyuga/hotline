@@ -1,12 +1,7 @@
 use super::*;
 
 #[tokio::test]
-async fn a_voice_call_carries_heard_said_and_a_playable_clip() {
-    voice_reply_is_delivered("The failing PR needs a test fix.", 1).await;
-}
-
-#[tokio::test]
-async fn a_reply_with_trailing_whitespace_is_delivered_in_the_call() {
+async fn a_voice_call_delivers_a_trimmed_reply_and_a_playable_clip() {
     voice_reply_is_delivered("The failing PR needs a test fix. \n\t", 1).await;
 }
 
@@ -110,8 +105,28 @@ impl Dispatcher for ClipCheck {
     ) -> Result<String, String> {
         Ok(text.into())
     }
-    async fn rewrite(&self, _: &str, _: &str, _: &str, _: Arc<Budget>) -> Result<String, String> {
+    async fn rewrite(
+        &self,
+        _: &str,
+        _: &str,
+        _: &[String],
+        _: &str,
+        _: Arc<Budget>,
+    ) -> Result<String, String> {
         unreachable!("a desk call has no teammate's reply to rewrite")
+    }
+    async fn acknowledge(&self, _: &str, _: &str, _: Arc<Budget>) -> Result<String, String> {
+        unreachable!("a desk call has no teammate to acknowledge for")
+    }
+    async fn progress(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Arc<Budget>,
+    ) -> Result<String, String> {
+        unreachable!("a desk call has no teammate working in silence")
     }
 }
 

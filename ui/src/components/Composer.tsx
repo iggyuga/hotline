@@ -1,11 +1,10 @@
-import { type KeyboardEvent as KeyEvent, type PointerEvent as ButtonPointerEvent, type ReactNode, useEffect, useId, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { type PointerEvent as ButtonPointerEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import type { Attachment, SessionState } from "../generated/contract";
 import type { Refill } from "./Conversation";
 import { VoiceMeter } from "./VoiceMeter";
-import { ArrowUpIcon, ChevronDownIcon, CloseIcon, HangUpIcon, MicIcon, PlusIcon, StopIcon, VoiceIcon } from "../icons";
-import { isWorking, type WorkMark } from "../activity";
-import { Glyph } from "../ui/Glyph";
+import { ArrowUpIcon, CloseIcon, HangUpIcon, MicIcon, PlusIcon, StopIcon, StopKeyIcon, VoiceIcon } from "../icons";
+import { isWorking } from "../activity";
 import { readImage } from "@tauri-apps/plugin-clipboard-manager";
 import { pickAttachments, stage } from "../serverFiles";
 import { sizeText } from "../sizes";
@@ -25,8 +24,6 @@ import {
 } from "../voice/dictation";
 import { useDeskModelOffer } from "../voice/desk";
 import { setHearOnThisMac } from "../voice/hearing";
-import type { LiveThread } from "../liveThreads";
-import { ThreadsKey, ThreadsPanel } from "./LiveThreads";
 
 /** The field stops growing here, and scrolls from then on. */
 const MAX_HEIGHT = 220;
@@ -51,16 +48,18 @@ export function isDown(state: SessionState): boolean {
  * head of the pill, and chips there are files picked, dropped or pasted,
  * never a path typed or pasted into it as words. Escape gives up a dictation
  * first, then puts the chips down, then the quote, then it interrupts a turn.
- * What the teammate left running stands at the pill's top right (`corner`).
- * With threads running in the session the pill is two rows, as the phone's
- * is, and the bottom row's right has their count (`threads`), which opens
- * them as the pill's first row.
+ * The threads running in the session, and the commands the teammate left
+ * running, are counted on the band's menu key and listed in the menu. What
+ * the teammate is doing is not in the pill: it is the status pill in the
+ * row above it (StatusPill.tsx), and the pill keeps its one row while the
+ * teammate works.
  */
 export function Composer({
 	personaId,
 	name,
 	state,
 	replyQuote,
+	quoteLead = "Replying to ",
 	onSend,
 	onCall,
 	onHangUp,
@@ -68,11 +67,8 @@ export function Composer({
 	onCancel,
 	onClearReply,
 	onDraftChange,
-	corner,
 	above,
-	stopOnCard = false,
-	work,
-	threads,
+	aboveInside = false,
 	focused = false,
 	embedded = false,
 }: {
@@ -80,6 +76,8 @@ export function Composer({
 	name: string;
 	state: SessionState;
 	replyQuote: string | null;
+	/** What the quote is to the line being written: a reply to a message, or a follow-up on an inbox topic. */
+	quoteLead?: string;
 	onSend(text: string, attachments: Attachment[]): void;
 	onCall?: (() => void) | undefined;
 	/** Ends the call to this teammate, while there is one. */
@@ -89,38 +87,14 @@ export function Composer({
 	onCancel(): void;
 	onClearReply(): void;
 	onDraftChange?(hasContent: boolean): void;
-	/** Keys that sit on the pill's top right, over the conversation's foot. */
-	corner?: ReactNode;
 	/** The peek, standing up out of the pill's top over the conversation's foot. */
 	above?: ReactNode;
-	/** Stop is on the work card above while a turn runs (Transcript's `onStop`), so the pill has none. */
-	stopOnCard?: boolean;
 	/**
-	 * What the teammate is doing, as the composer's bottom row while a turn
-	 * runs: the mark, moving by what it said it is on, and its own words
-	 * beside it, between the plus and the keys. A press opens the turn's path
-	 * in the pane; while something needs the person it grows what needs them
-	 * (`above`) up inside the pill instead, and folds it.
+	 * `above` as the pill's first row instead, at its full width: the card
+	 * waiting on the person, or the peek while the teammate works, opened
+	 * from the status pill.
 	 */
-	work?: ({ open: boolean; onToggle(): void } & WorkMark) | undefined;
-	/**
-	 * The threads running in the teammate's session, its Threads list's Live
-	 * group (task-437): counted at the
-	 * bottom row's right, and listed in a panel that grows the pill up while
-	 * open. The panel closes on Escape, a press outside the composer, or the
-	 * count pressed again; the field stays in use under it.
-	 */
-	threads?:
-		| {
-				rows: readonly LiveThread[];
-				/** What the teammate was told that the person has not read, counted on the panel's All threads row. */
-				fresh?: number | undefined;
-				isOpen(thread: LiveThread): boolean;
-				onOpen(thread: LiveThread): void;
-				/** Opens the full Threads list in the pane, from the panel's last row. */
-				onAll(): void;
-		  }
-		| undefined;
+	aboveInside?: boolean;
 	/** Takes the keys while true: a conversation with nothing said yet has nothing else to do. */
 	focused?: boolean;
 	/**
@@ -147,64 +121,6 @@ export function Composer({
 	const area = useRef<HTMLTextAreaElement>(null);
 	const working = isWorking({ state });
 	const shell = useRef<HTMLDivElement>(null);
-	const threadsKey = useRef<HTMLButtonElement>(null);
-	const panelId = useId();
-	const threadRows = threads?.rows ?? [];
-	const [threadsWanted, setThreadsWanted] = useState(false);
-	// With none left running it closes, and does not come back by itself for the next one.
-	const threadsOpen = threadsWanted && threadRows.length > 0;
-	if (threadsWanted && threadRows.length === 0) setThreadsWanted(false);
-	const firstRow = (last = false) => {
-		const rows = document.getElementById(panelId)?.querySelectorAll<HTMLElement>(".list-row");
-		rows?.[last ? rows.length - 1 : 0]?.focus();
-	};
-	// Opened from the keyboard, focus goes to its first row once it is drawn.
-	const [focusRow, setFocusRow] = useState(false);
-	useEffect(() => {
-		if (!threadsOpen || !focusRow) return;
-		setFocusRow(false);
-		firstRow();
-	});
-	// Escape closes the panel before anything else on the window hears it
-	// (attachments, the quote, an interrupt), and focus goes back to the
-	// count, unless it is in the field, where the person is typing. A press
-	// outside the composer closes it too, and leaves focus where it landed.
-	useEffect(() => {
-		if (!threadsOpen) return;
-		const onKey = (event: KeyboardEvent) => {
-			if (event.key !== "Escape" || event.defaultPrevented || (event.target as Element | null)?.closest("[data-private-terminal]")) return;
-			event.preventDefault();
-			event.stopImmediatePropagation();
-			setThreadsWanted(false);
-			if (document.activeElement !== area.current) threadsKey.current?.focus();
-		};
-		const away = (event: MouseEvent) => {
-			if (shell.current?.contains(event.target as Node | null)) return;
-			setThreadsWanted(false);
-		};
-		window.addEventListener("keydown", onKey, true);
-		document.addEventListener("mousedown", away, true);
-		return () => {
-			window.removeEventListener("keydown", onKey, true);
-			document.removeEventListener("mousedown", away, true);
-		};
-	}, [threadsOpen]);
-	const toggleThreads = (keyboard: boolean) => {
-		if (threadsOpen) {
-			setThreadsWanted(false);
-			return;
-		}
-		setThreadsWanted(true);
-		if (keyboard) setFocusRow(true);
-	};
-	const keyArrows = (event: KeyEvent<HTMLButtonElement>) => {
-		if (!threadsOpen || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
-		event.preventDefault();
-		// The panel stands above the count: up reaches its nearest row.
-		firstRow(event.key === "ArrowUp");
-	};
-	const twoRows = work !== undefined || threadRows.length > 0;
-	const blocked = work?.activity.phase === "blocked";
 	useEffect(() => {
 		if (focused) area.current?.focus();
 	}, [focused]);
@@ -389,7 +305,7 @@ export function Composer({
 	// down even when the field is not focused — and it does so before the
 	// conversation's listener puts the quote down.
 	useEffect(() => {
-		if (attachments.length === 0 || dictating || threadsOpen) return;
+		if (attachments.length === 0 || dictating) return;
 		const onKey = (event: KeyboardEvent) => {
 			if (event.key !== "Escape" || (event.target as Element | null)?.closest("[data-private-terminal]")) return;
 			event.preventDefault();
@@ -398,7 +314,7 @@ export function Composer({
 		};
 		window.addEventListener("keydown", onKey, true);
 		return () => window.removeEventListener("keydown", onKey, true);
-	}, [attachments.length, dictating, threadsOpen]);
+	}, [attachments.length, dictating]);
 
 	const submit = () => {
 		countdown.cancel();
@@ -448,59 +364,13 @@ export function Composer({
 		/* Positioned, so it paints over the scroller before it, which is
 		   positioned too and would otherwise sit on the pill's top edge. */
 		<div className="relative shrink-0 px-6 pb-4">
-			<div ref={shell} className="relative mx-auto w-full max-w-[46rem]">
-				{corner !== undefined && <div className="composer-corner">{corner}</div>}
-				{!twoRows && above}
-				<div className="composer" data-work={twoRows || undefined}>
-					{threadsOpen && threads !== undefined ? (
-						<ThreadsPanel
-							id={panelId}
-							threads={threadRows}
-							fresh={threads.fresh}
-							isOpen={threads.isOpen}
-							onOpen={(thread) => {
-								setThreadsWanted(false);
-								threads.onOpen(thread);
-							}}
-							onAll={() => {
-								setThreadsWanted(false);
-								threads.onAll();
-							}}
-							onEdge={() => threadsKey.current?.focus()}
-						/>
-					) : (
-						(work === undefined || work.open) && twoRows && above
-					)}
+			<div ref={shell} className="relative mx-auto w-full max-w-[43rem]">
+				{!aboveInside && above}
+				<div className="composer" data-rows={aboveInside || undefined}>
+					{aboveInside && above}
 					<button type="button" className="composer-key composer-attach" title="Attach a file" aria-label="Attach a file" onClick={() => void attach()}>
 						<PlusIcon />
 					</button>
-					{work !== undefined && (
-						<button
-							type="button"
-							className="composer-work"
-							data-sleeping={work.sleeping || undefined}
-							data-blocked={blocked || undefined}
-							aria-expanded={work.open}
-							aria-label={work.activity.word === "" ? (work.open ? "Hide the path" : "Show the path") : undefined}
-							title={blocked ? (work.open ? "Hide the steps" : "Show the steps") : work.open ? "Hide the path" : "Show the path"}
-							onClick={() => {
-								// What the row opens takes the pill's first row from the threads;
-								// already open under them, it is shown rather than folded.
-								setThreadsWanted(false);
-								if (!(threadsOpen && work.open)) work.onToggle();
-							}}
-						>
-							<Glyph phase={work.activity.phase} />
-							{/* Keyed by the words, so new words come in rather than change in place. */}
-							{work.activity.word !== "" && (
-								<span key={work.activity.word} className="composer-work-word">
-									{work.activity.word}
-								</span>
-							)}
-							{blocked && <ChevronDownIcon className="composer-work-chevron" />}
-						</button>
-					)}
-					{work === undefined && twoRows && <span aria-hidden="true" className="flex-1" />}
 					<div className="composer-body">
 						{sendingSince !== null && (
 							<p className="composer-sending" role="status">
@@ -514,10 +384,10 @@ export function Composer({
 						{replyQuote !== null && (
 							<div className="flex items-center gap-2 pt-1">
 								<p className="quote mb-0 min-w-0 flex-1">
-									<span className="text-ink-3">Replying to </span>
+									<span className="text-ink-3">{quoteLead}</span>
 									{replyQuote}
 								</p>
-								<button type="button" className="chip-x" aria-label="Stop replying" onClick={onClearReply}>
+								<button type="button" className="chip-x" aria-label={quoteLead === "Replying to " ? "Stop replying" : "Stop following up"} onClick={onClearReply}>
 									<CloseIcon />
 								</button>
 							</div>
@@ -614,10 +484,9 @@ export function Composer({
 							</p>
 						)}
 					</div>
-					<ThreadsKey count={threadRows.length} open={threadsOpen} panelId={panelId} keyRef={threadsKey} onToggle={toggleThreads} onKeyDown={keyArrows} />
-					{working && !stopOnCard && (
+					{working && (
 						<button type="button" className="composer-key composer-stop" title="Interrupt (Esc)" aria-label="Interrupt" onClick={onCancel}>
-							<StopIcon />
+							<StopKeyIcon />
 						</button>
 					)}
 					{dictating ? (

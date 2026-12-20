@@ -16,6 +16,9 @@ code implements them, are [wire.md](wire.md), [log.md](log.md) and
 - cargo-machete 0.9.2 and cargo-deny 0.20.2, for the dependency gates in
   `make check`: `cargo install --locked cargo-machete@0.9.2 cargo-deny@0.20.2`.
   Another version stops `make check` with that line; the Makefile says why.
+- cargo-nextest 0.9.152, which runs the Rust tests in `make check` and CI
+  ([The Rust tests](#the-rust-tests)):
+  `cargo install --locked cargo-nextest@0.9.152`. It is pinned the same way.
 - [Bun](https://bun.sh), for the window's install, typecheck, Vite, and
   production build.
 - On macOS, Xcode or its Command Line Tools: `build.rs` compiles the
@@ -57,6 +60,7 @@ crates/hotline-support/src/   the utilities that hold no Hotline state; a leaf c
   thumbs.rs                  smaller copies of pictures for a phone
   fence.rs                   the one fence around anything quoted out of a conversation
   log_file.rs                where the app's own lines go when nobody reads its output
+  process.rs                 where every child process is made, so none opens a console window on Windows
   process_windows.rs         a Windows child's kill-on-close job
 crates/hotline-store/src/     what is kept on disk and rebuilt from it; on the two leaves and nothing else
   log/                       streams: append, fold, segments, subscribe; tapes and threads
@@ -125,7 +129,6 @@ crates/hotline-core/src/
   import.rs                  copies an existing Hotline data directory
   import/                    the previous edition's roster and records, read-only
   test_support.rs            what the unit tests of more than one module share
-  bin/hotline-import.rs      the importer as a binary
   bin/hotline-mcp-echo.rs    a one-tool stdio server the MCP harnesses spawn
   bin/hotline-models-sync.rs rewrites models.json from models.dev
 crates/hotline-core/models.json  the model catalogue: a filtered snapshot of models.dev
@@ -149,11 +152,12 @@ before anything is served.
 
 ```bash
 make dev        # the Tauri shell, Vite with hot reload, on .hotline-dev
-make check      # the window's typecheck, lint and tests, the dependency gates, the Python tests, cargo fmt, clippy -D warnings, cargo test
+make check      # the window's typecheck, lint and tests, the dependency gates, the Python tests, cargo fmt, clippy -D warnings, the Rust tests under nextest
 make verify     # the headless harnesses, driving the real core over the wire
 make precheck   # what CI's runners would fail, caught here; see Before pushing
 make build      # a release bundle under target/release/bundle (unsigned)
 make icons      # every platform's app icon, and the tray marks, from assets/
+make voice-bench  # a Turn by turn call's latency per stage on local models (crates/hotline-cli/tests/voice_bench/README.md)
 ```
 
 A release is a tag `desktop-vX.Y.Z` whose version matches `Cargo.toml` and
@@ -184,18 +188,27 @@ advisories licenses` (no advisory against `Cargo.lock` that `deny.toml`
 does not list with its review condition, and no crate under a license
 nobody reviewed), `scripts/window_licenses.py` (the same for the window's
 packages; [THIRD-PARTY-NOTICES.md](../THIRD-PARTY-NOTICES.md) says what was
-reviewed) and `bun audit` in `ui/` (no advisory at all); the speech engine fetched and checked against its pinned hash;
-`scripts/security-citations` (every test `docs/security.md` cites is a `fn` in
+reviewed) and `bun audit` in `ui/` (no advisory at all, but the ones the Makefile's `BUN_AUDIT_IGNORE` names with their reasons); the speech engine fetched and checked against its pinned hash;
+`scripts/security-citations` (every test `docs/security.md` or
+`docs/contract/phone.md` cites is a `fn` in
 the file its row names); the Python tests under `scripts/` and
 `site/tests/`; `cargo fmt --all --check`; `cargo clippy --workspace
---all-targets -- -D warnings`; `cargo test --workspace`. A window that
-does not compile is a broken build however green the Rust is.
+--all-targets -- -D warnings`; `cargo nextest run --workspace`, then
+`cargo test -p hotline-contract` ([The Rust tests](#the-rust-tests)). A
+window that does not compile is a broken build however green the Rust is.
 
 `make verify` is `cargo test --workspace --test '*'`: the integration
 tests under `crates/hotline-core/tests/`, not the unit tests that live beside
-the code. `make check` already runs those unit tests as part of
-`cargo test --workspace`. The tests that talk to a real agent are skipped
-unless you set the env they name — see [The harness](#the-harness).
+the code. `make check` already runs those, and the unit tests, under
+nextest. The tests that talk to a real agent are skipped unless you set the
+env they name — see [The harness](#the-harness).
+
+`HOTLINE_TRACE_SENDS=1` on a desk run from a terminal writes one stderr line
+per person's line said to a teammate, with millisecond stamps from its arrival
+for the start gate (and who held it), a chapter's close and stop, the fresh
+start's parts, the marker and the line itself, and one line for each start no
+message is waiting in. `crates/hotline-core/src/session/send_trace.rs` says
+what each step is. Off, it costs nothing but a flag read.
 
 Two more variables are for development only. `HOTLINE_EXTRA_DESKS` adds
 desks to the window's list by endpoint: a JSON list of `{ "id", "name",
@@ -204,6 +217,97 @@ A malformed entry is skipped and said. `HOTLINE_DEV_SIGN_IDENTITY` picks
 the certificate `make dev` signs the debug binary with on macOS
 (`scripts/cargo-dev-sign`); without it the first "Apple Development"
 identity in the keychain is used, and with none the binary stays unsigned.
+
+## CI workflows
+
+**Verify** runs on PRs and main. Its hosted route job compares the PR merge base
+or the pushed commits. The job summary shows proposed and selected checks.
+Unknown desktop inputs keep the native matrix; a missing diff enables all jobs.
+Shared runs formatting, dependency policy, Bun and Python tests. Desktop runs
+Clippy, nextest, the unfiltered contract generator and typecheck on each OS.
+Native credentials are checked on Windows and macOS. The real server browser
+uses Ubuntu 22.04. Isolation uses disposable Linux and macOS hosts with the
+supported runtimes. Site builds the docs and checks the landing page's local
+references. Fork jobs use hosted runners.
+
+With the repository variable `CI_SELECTIVE` unset, publishing-only changes
+still receive desktop checks. Set it to `true` after comparing routes, test
+inventories and job outcomes. Unset it to return to broad checks. A manual
+Verify dispatch always selects the full route.
+
+Isolation runs the original full `make check` beside its focused steps only
+when the run is not a pull request (a push to main or a manual run): a pull
+request already ran every test on that system in Desktop. Its Rust cache is
+Desktop's on the same system, restored read-only (`Desktop` is the sole writer).
+The repository keeps 10 GB of caches and evicts the least recently used past
+that, and two caches for one build were 4 GB of it. External dev dependencies
+and build scripts carry `debug = 0` (Hotline's own crates keep debug info
+locally and line tables in CI), every saving job runs
+`scripts/prune_target_cache.py` before `Swatinem/rust-cache` uploads so stale
+Cargo build-dir hashes and always-rebuilt speech artifacts do not accumulate.
+Cleanup reads UTF-8 Cargo output from the actual Clippy, nextest and contract
+steps or the unsigned Tauri build, never a second compilation. PRs preview the
+cleanup without deleting files. Missing or incomplete logs keep dependency
+hashes. Neither Cargo tool binaries (`cache-bin: false`) nor Bun downloads
+(`no-cache: true`) enter the cache. A change to `Cargo.lock` saves every cache
+again under a new name and leaves the old ones, so after main's Verify the
+`prune-caches` job (`scripts/prune_caches.py`) deletes all but the newest cache
+of each job and system on main, so a new Rust stable retires the old
+toolchain's caches as well. The server browser keeps no cache (it is not the
+longest job). What is left stays around 8.3–8.5 GB across Windows, Linux,
+macOS and the four release builds, leaving ~2 GiB under GitHub's 10 GiB cap.
+
+**Maintenance** can be dispatched for a shell probe, to warm main's four
+release caches, or to validate four unsigned builds. `CARGO_PROFILE_DEV_DEBUG`
+is scoped to `shell-probe` so `release-cache` produces the exact same cache key
+hash that **Release** restores. Verify requests validation on release branches
+and build-sensitive PRs, and on substantive pushes to main. After selective
+rollout, publishing-only main changes skip the builds and test-only pushes can
+warm the cache. An exact hit skips a warming build; validation always compiles.
+**Release** owns signing, manifests and publishing.
+
+## The Rust tests
+
+`make check` and CI run the Rust tests with
+[cargo-nextest](https://nexte.st), configured in `.config/nextest.toml`.
+It runs each test in a process of its own, so a test that passes only
+beside another (a global, a shared temp path) fails here. A test running
+for 60 seconds is reported `SLOW`, and at 180 it is ended and fails as
+`TIMEOUT` with its name, where a hang used to show only as the CI job's
+time limit. The SVG face rasteriser crates (`resvg`, `usvg`, `tiny-skia`) build
+optimised in dev alongside the image and audio codecs so `session::avatar::face`
+finishes in a few seconds instead of tens of seconds, and the `ci` profile
+starts the slowest test families first (`priority = 50`) with
+`NEXTEST_TEST_THREADS=6` on hosted runners.
+
+Two things stay on `cargo test`. The contract crate's export tests write
+`ui/src/generated/contract.ts`, and ts-rs starts that file afresh in each
+process that writes it: under nextest every export test would leave the
+file holding its own type alone ([The generated
+contract](#the-generated-contract)). So the config's `default-filter` leaves
+`hotline-contract` out, and `cargo test -p hotline-contract` runs it, last
+in `make check`. And nextest does not run doc tests; the workspace has none.
+Runs filtered by name, `-- --ignored` runs and the `shuffle` leg are plain
+`cargo test` as before.
+
+```bash
+cargo nextest run --workspace                      # what make check runs
+cargo nextest run -p hotline-voice acknowledge     # a filter, as with cargo test
+cargo nextest run -E 'test(=voice::acknowledge::a_teammate_working_in_silence_is_heard_saying_what_it_is_doing)'
+```
+
+Locally a test runs once: no retries, because a flaky test is fixed at its
+cause. CI runs the `ci` profile, which retries a failed test once, only so
+that nextest can tell a flaky test from a broken one. A test that fails
+twice fails the job. A test that fails and then passes leaves the job
+green and is named as flaky three ways. The test step's log has
+`TRY 1 FAIL` on its line, with that attempt's output, then `TRY 2 PASS`;
+the summary at its end lists it as `FLAKY 2/2`. The run has a warning
+annotation, *Flaky test*. And the job's summary has a table, written by
+`scripts/flaky_tests.py` from `target/nextest/ci/junit.xml`, of the test
+binary, the test and how many attempts failed. A flaky test in that table
+is a task, not a pass: run it alone and under load until it fails, and
+fix the cause.
 
 ## Before pushing
 
@@ -227,8 +331,9 @@ rustup, and announced first.
 | --- | --- | --- |
 | `fmt` | `cargo fmt --all --check` | unformatted Rust |
 | `lockfile` | `cargo metadata --locked`, `bun install --frozen-lockfile` | a `Cargo.lock` or `bun.lock` that CI's `--locked` refuses |
+| `deps` | `make deps`: `cargo machete`, `cargo deny check advisories licenses`, `bun audit` | an advisory published since the lockfile last changed, an unused dependency, an unreviewed licence |
 | `actionlint` | `actionlint` (with shellcheck) | a workflow that reads what is not there, a `run:` script shellcheck faults |
-| `citations` | `scripts/security-citations` | a test `docs/security.md` cites that is renamed or moved without its row |
+| `citations` | `scripts/security-citations` | a test `docs/security.md` or `docs/contract/phone.md` cites that is renamed or moved without its row |
 | `contract` | every ts-rs export test, writing `contract.ts` from nothing | a committed contract that is stale, or that a filtered run truncated; the file you have is put back |
 | `clippy` | `cargo clippy --workspace --all-targets --locked -- -D warnings` | the host's lints |
 | `windows` | the same clippy for `x86_64-pc-windows-msvc`, through `cargo xwin` | Windows-only code, and code only Unix uses that is dead on Windows |
@@ -261,8 +366,11 @@ How the less obvious legs work:
   run even after one fails. The container's masked `/proc` paths are
   cleared so bubblewrap can mount its own: the workspace shell's sandbox
   tests, ignored on Linux unless asked for, run here with `--ignored`, as
-  in workspace-isolation.yml; ci.yml's Linux job, without the AppArmor
+  in Verify’s isolation job; ci.yml's Linux job, without the AppArmor
   grant, reports them ignored.
+  The tests run under `cargo test`, not nextest as in CI: the image has no
+  nextest, and one process per binary also catches the test that passes
+  alone and fails beside another, which nextest's process per test hides.
   The container is arm64, this Mac's own architecture, where the runner
   is x86_64: code that differs by architecture rather than by operating
   system is the one thing this leg does not see. `container volume rm`
@@ -381,12 +489,18 @@ The parts fold into one state, so the row says whether the harness is
 behind, not which part is. Each CLI is checked and updated the way it was
 installed, read off where its command really lives: the npm of its npm
 prefix, the `brew` of its Homebrew prefix, or its own updater (`claude
-update`, `cursor-agent update`, `opencode upgrade`). A mise shim is followed
+update`, `cursor-agent update`, `grok update`, `opencode upgrade`; a legacy
+Grok or Cursor CLI is offered Grok Build 2.0 by its own switch). A mise shim is followed
 to the real command first. An adapter is behind when today's catalogue pins
 a newer version than the last start ran; Update puts it in npm's cache so
 the next start does not wait. A check runs when the screen opens and the last
 is six hours old, or on Check now; never from a teammate. A session keeps the version it started
 with, so a teammate gets an update at its next start.
+
+Antigravity on the person's own `agy` shows that `agy`'s version. It
+updates itself, so the row offers nothing to press. Hotline installs no
+`agy` of its own: with none 1.5.26 or newer, Antigravity runs on the
+registry's packaged server.
 
 The configured targets are macOS aarch64/x86_64 app bundles, Linux x86_64
 and aarch64 AppImage/deb/rpm, and a Windows x86_64 per-user NSIS installer. Explicit manifest keys include the installer suffix, so a
@@ -514,7 +628,7 @@ everywhere.
 | AppImage | `0.49.0-beta.1`, in its file name | the format has no version order; the updater replaces the file |
 | deb | `0.49.0~beta.1` | dpkg reads `0.49.0-beta.1` as version `0.49.0` at revision `beta.1`, which is newer than `0.49.0`. The workflow rewrites the one `Version:` line (`scripts/deb_version.py`) and signs the package again |
 | rpm | version `0.49.0`, release `0.beta.1` | `-` cannot be in an rpm version, and the bundler refuses one. Release `0.beta.1` sorts before the final's release `1`, so `rpm -U` takes the final as an upgrade. The workflow packs the rpm in a step of its own with that label and signs it again under the semver |
-| Server archive | `0.49.0-beta.1`, in its file name | `hotline update` reads only Stable's manifest and refuses a pre-release for `--version`, so a server gets a beta only when someone unpacks one by hand; it then moves to the final by `hotline update`, which compares by semver |
+| Server archive | `0.49.0-beta.1`, in its file name | `hotline update` reads only Stable's manifest and refuses a pre-release for `--version`, so use the installer with `--server --track beta` for each Beta update. It reads the desktop Beta pointer and verifies the matching server archive against the release checksums |
 
 The rpm mapping must not change in the middle of a release's betas: rpm
 sorts `0.49.0~beta.2` (the form a later bundler writes by itself) before
@@ -537,7 +651,8 @@ From the release branch, with `make precheck` passing:
 2. Set the version and bring the lock file along:
    `python3 scripts/release_version.py X.Y.Z-beta.N --set && cargo update --workspace`.
    That changes `Cargo.toml`, `crates/hotline-app/tauri.conf.json` and the
-   workspace's own entries in `Cargo.lock`.
+   workspace's own entries in `Cargo.lock`. A final also changes the
+   version `site/public/index.html` shows.
 3. Commit it as `Release X.Y.Z-beta.N`, push the branch, and wait for CI on
    that commit.
 4. Tag that commit `desktop-vX.Y.Z-beta.N` and push the tag. Betas count up
@@ -553,7 +668,7 @@ desk still on a beta is moved to it from either track.
 ### The first dry run
 
 Nothing above has run on GitHub's runners. Before the first beta is tagged,
-run the workflow by hand on the pushed branch (**Actions → desktop-release →
+run the workflow by hand on the pushed branch (**Actions → Release →
 Run workflow**), twice: once with **version** `0.49.0-beta.1`, and once with
 it empty. A hand run publishes nothing and moves neither manifest. The
 first run must show:
@@ -568,12 +683,12 @@ first run must show:
 - [ ] Mac signing and notarization pass with the version `0.49.0-beta.1`.
 - [ ] Each `desktop-*` artifact holds its packages named
       `hotline_0.49.0-beta.1_<platform>…`, each updater package with a
-      `.sig` beside it: nine packages and nine signatures in all, and two
+      `.sig` beside it: eight packages and eight signatures in all, and one
       `.dmg`.
 - [ ] Both `server-*` artifacts hold `hotline-server_0.49.0-beta.1_….tar.gz`.
 - [ ] The `manifest` job is green. Its `release-manifest` artifact holds
       `updater-0.49.0-beta.1.json`, with `"version": "0.49.0-beta.1"` and
-      nine platforms whose URLs are under
+      eight platforms whose URLs are under
       `releases/download/desktop-v0.49.0-beta.1/`, and it holds **no**
       `latest.json`.
 - [ ] `publish` and `beta-track` are skipped. No release, draft or tag was
@@ -684,11 +799,24 @@ roster as `pin`): they leave the list and sit at the top of the rail as larger
 faces with the name under each, stacked above a hairline in the faces-only
 rail, with the same status, unread and busy marks. They reorder by dragging, or
 Move left / right in the row's context menu, and the Teammate 1–9 chords
-count pins first. While Settings is open the rail is its
+count pins first, then the list in the order it is shown. The list under the
+pins is the desk's own order once anyone arranges it, by dragging a row or
+Move up / down in its menu (`persona.arrange`, stored as the room setting
+`teamOrder` and carried on the roster as `place`); every window of the desk
+shows it. Until then it is the roster's order. A teammate the desk has not
+placed, a new one say, goes after the placed ones, and a placed teammate
+waiting on the person keeps its place and shows its mark rather than moving
+to the top (`arranged` in `ui/src/pins.ts`, the one place that rule lives).
+With several desks in the rail, a row moves only among its own desk's rows,
+and the desks' lists interleave by who is waiting, then who spoke last, each
+keeping its own order. The desk filter shows a desk's rows whole or not at
+all, so a move is always made against the whole of its desk's list. Faces and
+rows are dragged with pointer events (`ui/src/railDrag.ts`), not the page's
+drag and drop, which the window keeps for files dropped on it. While Settings is open the rail is its
 sections — General, Providers, Tools, Computer, Updates, Import — with a back key in its band
 where the team's plus was, and the pane shows one section at a time. The
-teammate inspector sits beside the
-conversation; search is a popover that hangs under the band over the
+conversation's menu sits beside the
+conversation, with the teammate's settings a page of it; search is a popover that hangs under the band over the
 conversation already on screen. Band is the chrome strip: it drags the
 window, and a double-click maximises.
 
@@ -729,7 +857,7 @@ keep it that way, and never `eprintln!` a key, a token or a request body.
 `hotline serve` logs to its journal.
 
 One desk runs per data directory. Before the room opens, every process
-that writes it — the app, `hotline serve`, `hotline-import` — takes an
+that writes it — the app, `hotline serve`, `hotline restore` — takes an
 exclusive lock on `desk.lock` there (`hotline_support::room_lock`), in every
 build; a file system that cannot lock is an error, not an unguarded room.
 The app also writes, beside it, the loopback port it answers on to
@@ -797,9 +925,10 @@ Each wire type is defined once in Rust, with serde and ts-rs, in
 `crates/hotline-contract`, a file per concern, each re-exported from its
 `lib.rs`. The crate depends on no other Hotline crate, and `hotline-core`
 re-exports it as `contract`, so `hotline_core::contract::X` names every one;
-the types that belong to Remote, linked desks and the importer are
-re-exported again from those modules. `cargo test -p hotline-contract` runs
+the types that belong to Remote and linked desks are re-exported again
+from those modules. `cargo test -p hotline-contract` runs
 the export tests and writes `ui/src/generated/contract.ts`.
+nextest does not run that crate: see [The Rust tests](#the-rust-tests).
 `.cargo/config.toml` points ts-rs at that directory and tells it a 64-bit
 integer is a JavaScript `number`, because every number on this wire arrives
 as `JSON.parse` produces it.
@@ -921,12 +1050,12 @@ with `--ignored`, failing by name when their env is missing. One starts a
 Hotline Agent turn with a real key in `HOTLINE_HARNESS_ANTHROPIC_KEY`, has it
 read a file, and checks the tape. The others are the same proof for the
 other kind of agent: set `HOTLINE_HARNESS_ACP` to a backend id this machine
-can run (`cursor`, say) and they drive a real harness as a child, including
+can run (`grok-build`, say) and they drive a real harness as a child, including
 a line sent mid-turn.
 
 ```bash
 HOTLINE_HARNESS_ANTHROPIC_KEY=… cargo test -p hotline-core --test integration -- --ignored a_turn_with_a_real_key
-HOTLINE_HARNESS_ACP=cursor cargo test -p hotline-core --test integration -- --ignored real_acp_harness
+HOTLINE_HARNESS_ACP=grok-build cargo test -p hotline-core --test integration -- --ignored real_acp_harness
 ```
 
 A harness that wants state in a stream asks the core over the wire, or
@@ -938,40 +1067,3 @@ long enough: `common::until(what, cond)` in a harness, and
 `test_support::until(what, cond)` in a unit test, each giving up after one
 generous minute with `what` in the failure. A loaded runner only makes them
 slower, so a test asserts what happened and in what order, never how fast.
-
-## hotline-import
-
-```bash
-cargo run -p hotline-core --bin hotline-import -- <from> <to>
-```
-
-Reads the previous edition's layout at `<from>` and writes this tree's
-streams and vault at `<to>`. The source is never written: `store.sqlite`
-is copied (the database and its `-wal`, never the `-shm`) into a private
-temporary directory so SQLite cannot leave sidecars beside a directory it
-must not write, and a copy that does not check out is an error rather
-than a smaller roster. Tapes are copied, secrets are read out of the old
-vault. A teammate already in the roster, a tape that already exists
-here, and a setting already set (a tombstone is not a set setting) are
-left alone, so running it twice is the same as running it once.
-`mcpServers` comes over when the shape is one this tree accepts; an
-entry it cannot read is named on `notes` and the rest of the list still
-lands. A key this Hotline does not have is skipped with a row, not dropped
-in silence.
-
-Success prints a JSON report (`teammates`, `tapes`, `threads`,
-`schedules`, `settings`, `keys`, `skipped`, `notes`) and exits 0. A
-failure prints the error and exits 1. Wrong arguments print
-`usage: hotline-import <from> <to>` and exit 2. The two paths must not
-resolve to the same directory, and `<to>` must not live inside `<from>`.
-
-The same importer is the `room.import` command on the wire. Imported
-teammates keep their working directories under the old data directory's
-`workspaces/`, by design: the workspace is the teammate's project, not
-something the importer copies. Backend ids are mapped onto this tree's
-registry (the previous edition's DEFAULT table — `pi`, `cursor`, `opencode`,
-`gemini`, `claude-acp`, `codex-acp` — already matches the hand-taught
-ids here). An id this build has no harness for is kept as written, and
-the report notes it so the session can refuse that start in a sentence.
-A search index that cannot be written is the same kind of note: the
-index is rebuildable, and the next start will catch up.

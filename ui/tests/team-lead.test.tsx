@@ -36,7 +36,6 @@ const entry = (id: string, createdAt: number, lead = false) => ({
 		mcpPolicy: { mode: "all", serverIds: [] },
 		skillPolicy: { mode: "all", names: [] },
 		backgroundWork: false,
-		allowedSenders: [],
 		sessionCheckpoints: [],
 		createdAt,
 		updatedAt: createdAt,
@@ -257,8 +256,8 @@ test("deleting the lead asks again while two or more remain, even after Not now"
 	expect(prompt()).toBeNull();
 });
 
-test("a desk of one asks nothing, and the welcome says the first teammate leads", async () => {
+test("a desk of one asks nothing: the welcome opens on the first teammate", async () => {
 	await open([]);
-	expect(container.textContent).toContain("Your first teammate leads the team.");
+	expect(container.textContent).toContain("Meet your first teammate");
 	expect(prompt()).toBeNull();
 });

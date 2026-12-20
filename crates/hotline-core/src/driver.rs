@@ -192,6 +192,10 @@ pub enum SubagentReport {
         child: String,
         status: SubagentStatus,
     },
+    /// The subagent is over and its harness never said how: Antigravity's,
+    /// which it stops sending steps of and never ends. Neither done nor
+    /// failed nor stopped.
+    Unsaid { child: String },
 }
 
 #[derive(Clone, Debug)]
@@ -264,6 +268,18 @@ impl ToolsSeen {
     }
 }
 
+/// The session that started a helper, as far as the helper's model requests
+/// may follow it ([`Driver::route_with`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParentRoute {
+    /// The `session-id` the parent's ChatGPT requests carry.
+    pub session: String,
+    /// The ChatGPT sign-in they go on: its login directory. A helper whose
+    /// model resolves to another sign-in, or to another provider, routes by
+    /// its own session: the parent's key is never sent on another account.
+    pub credential: std::path::PathBuf,
+}
+
 /// One agent, driven.
 #[async_trait]
 pub trait Driver: Send + Sync {
@@ -289,6 +305,24 @@ pub trait Driver: Send + Sync {
     }
     /// A signed-out child is initialized and recoverable, but has no session yet.
     fn startup_failure(&self) -> Option<String> {
+        None
+    }
+    /// The warnings the session's start writes on the tape once each, about
+    /// how the agent was started (names only, never a value).
+    fn start_notices(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// The quiet lines the session's start writes on the tape once each,
+    /// such as a newer version of the agent being available.
+    fn start_infos(&self) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// A mode the teammate's record names that the last start did not
+    /// launch the agent in, because the agent's own settings bar it (Grok
+    /// Build's Always approve under `disable_bypass_permissions_mode`).
+    fn barred_mode(&self) -> Option<String> {
         None
     }
 
@@ -323,18 +357,36 @@ pub trait Driver: Send + Sync {
         None
     }
 
+    /// Rows the agent writes into the conversation with no turn open, which
+    /// the session writes onto the tape as they come and nothing more: no
+    /// turn, no wake, no working state. An ACP agent's compaction between
+    /// turns is the one: taken as a turn, its note cut the compaction short
+    /// and the agent took the note up as a request (`driver/acp/compaction.rs`).
+    /// A driver whose agent writes nothing outside a turn answers `None`.
+    fn subscribe_asides(&self) -> Option<mpsc::UnboundedReceiver<Update>> {
+        None
+    }
+
     /// Lines the agent is to be woken with between turns: a command a turn
     /// of its left running ended on its own. The session takes each as a
     /// turn of its own, queued behind any in flight. Subscribing is what lets
     /// the driver leave commands running past a turn, so only the session
     /// that can be woken does; a driver that never leaves one answers `None`.
-    fn subscribe_wakes(&self) -> Option<mpsc::UnboundedReceiver<String>> {
+    fn subscribe_wakes(
+        &self,
+    ) -> Option<mpsc::UnboundedReceiver<crate::session::jobs::ProcessReturn>> {
         None
     }
 
     /// The commands the agent's turns left running, for the room to show the
     /// person and let them read and stop. Only Hotline Agent leaves any.
     fn processes(&self) -> Option<Arc<crate::session::jobs::Processes>> {
+        None
+    }
+
+    /// The mode the agent's process was started in, when it was started in
+    /// one (Grok Build's Always approve, a flag on its command line).
+    fn launched_mode(&self) -> Option<String> {
         None
     }
 
@@ -367,6 +419,20 @@ pub trait Driver: Send + Sync {
         reach: Reach,
     ) -> mpsc::Receiver<Update>;
 
+    /// Runs one turn on a line of Hotline's own rather than the person's:
+    /// work that came back, or a line that only wakes the agent. Nobody is
+    /// waiting on a reply, so an agent that answers it with nothing has ended
+    /// the turn rather than failed it. A driver that cannot tell an answer of
+    /// nothing from a failed one runs it as any line, which is the default.
+    async fn prompt_unasked(
+        &self,
+        text: String,
+        attachments: Vec<Attachment>,
+        reach: Reach,
+    ) -> mpsc::Receiver<Update> {
+        self.prompt(text, attachments, reach).await
+    }
+
     /// Runs the turn that just failed again, for the person's Retry. The
     /// words and attachments are the line that started it, already on the
     /// tape. A driver that keeps its own history re-runs it without adding
@@ -388,6 +454,20 @@ pub trait Driver: Send + Sync {
         false
     }
 
+    /// Hands the current activity a line of Hotline's own for the model to
+    /// read at its next step, without interrupting it: nothing running is
+    /// cut short and nothing queued is skipped. False means the activity
+    /// already ended or this driver has no such channel; the line is dropped.
+    fn note(&self, _text: String) -> bool {
+        false
+    }
+
+    /// Offers a note to an activity the agent started itself. A refusal is
+    /// final: this is never a reason to send a new prompt.
+    async fn note_unprompted(&self, text: String) {
+        self.note(text);
+    }
+
     /// Input admitted just before a failed activity closed, but never used in a request.
     fn take_unconsumed(&self) -> Vec<(String, Vec<Attachment>)> {
         Vec::new()
@@ -397,6 +477,12 @@ pub trait Driver: Send + Sync {
     fn checkpoint_valid(&self) -> bool {
         true
     }
+
+    /// Routes this session's model requests by `parent`, the session that
+    /// started it: a helper's requests reach the prompt cache its parent's
+    /// filled, when the helper's model is on the parent's own ChatGPT
+    /// sign-in. A driver whose provider routes by nothing ignores it.
+    fn route_with(&self, _parent: &ParentRoute) {}
 
     /// Stops the turn in flight. A driver with no turn running does nothing.
     fn cancel(&self);

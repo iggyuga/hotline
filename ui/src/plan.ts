@@ -19,7 +19,12 @@ const NAMES: Record<string, string> = {
 	seven_day_overage_included: "Fable",
 	overage: "Extra",
 	period: "Credits",
+	// A limit a refusal said is reached with no word of which (Antigravity's "Usage Limit Reached").
+	limit: "Limit",
 };
+
+/** A limit a harness said is reached without saying which of the plan's it is or how long it lasts (Antigravity's refusal). */
+const REACHED = "limit";
 
 /** Whether a window's reset has passed since it was read, so that what it says was used was the last period's. */
 export function rolledOver(window: PlanWindow, now: number = Date.now()): boolean {
@@ -49,12 +54,18 @@ const MAIN = new Set(["five_hour", "seven_day", "monthly"]);
 /**
  * The windows worth a line: the 5-hour, the weekly and the monthly when
  * read, the weekly always when there is no monthly (a dash until it is first
- * read, as Claude Code reports one window at a time), and a model's own only
- * once it nears its limit.
+ * read, as Claude Code reports one window at a time), a window the plan
+ * names by its model (Fable's) whenever it is read, and any other only once
+ * it nears its limit.
  */
 export function shownWindows(plan: PlanUsage): PlanWindow[] {
-	const shown = plan.windows.filter((window) => MAIN.has(window.kind) || window.status !== "allowed" || (window.usedPercent ?? 0) >= 80);
-	if (!shown.some((window) => window.kind === "seven_day" || window.kind === "monthly")) {
+	// A window the plan names by its model ("Weekly · Fable") has a line whenever it is read: how much of
+	// that model is left is asked long before it is nearly gone (owner, 2026-12-01).
+	const named = (window: PlanWindow) => window.label !== undefined && window.usedPercent !== undefined;
+	const shown = plan.windows.filter((window) => MAIN.has(window.kind) || named(window) || window.status !== "allowed" || (window.usedPercent ?? 0) >= 80);
+	// A plan read only through a refusal (Antigravity's) has no weekly window anyone will report, so no dash stands for one.
+	const reachedOnly = plan.windows.length > 0 && plan.windows.every((window) => window.kind === REACHED);
+	if (!reachedOnly && !shown.some((window) => window.kind === "seven_day" || window.kind === "monthly")) {
 		const at = shown.findIndex((window) => window.kind !== "five_hour");
 		shown.splice(at === -1 ? shown.length : at, 0, { kind: "seven_day", status: "allowed" });
 	}
@@ -185,10 +196,15 @@ export function windowUse(window: PlanWindow, now: number = Date.now()): string 
 	return window.status === "warning" ? "near the limit" : "in use";
 }
 
+/** A time of day as the plan's lines say it: "9pm", "9:30am", the minutes only when there are some. */
+export function shortClock(at: Date): string {
+	return at.toLocaleTimeString(undefined, { hour: "numeric", minute: at.getMinutes() === 0 ? undefined : "2-digit" }).replace(/\s/g, "").toLowerCase();
+}
+
 /** "resets 9pm", "resets Fri 9pm", "resets Nov 4": as near as the reset is, the time as the line says it. */
 export function resetText(resetsAt: number, now: number = Date.now()): string {
 	const at = new Date(resetsAt);
-	const time = at.toLocaleTimeString(undefined, { hour: "numeric", minute: at.getMinutes() === 0 ? undefined : "2-digit" }).replace(/\s/g, "").toLowerCase();
+	const time = shortClock(at);
 	const days = (resetsAt - now) / 86_400_000;
 	if (days < 0) return "reset";
 	if (new Date(now).toDateString() === at.toDateString()) return `resets ${time}`;
@@ -217,7 +233,9 @@ export function gaugeWindows(plan: PlanUsage | undefined): PlanWindow[] {
 	const longer = plan.windows.filter((window) => window.kind !== "five_hour" && window.kind !== "overage" && window.kind !== "period");
 	const longest = [...longer].filter((window) => window.windowMinutes !== undefined).sort((a, b) => (b.windowMinutes ?? 0) - (a.windowMinutes ?? 0))[0];
 	const outer = longer.find((window) => window.kind === "seven_day") ?? longer.find((window) => window.kind === "monthly") ?? longest;
-	if (outer === undefined) return five === undefined ? [] : [five];
+	// A limit a refusal said is reached, of no known length, is the one ring when there is nothing else.
+	const reached = longer.find((window) => window.kind === REACHED);
+	if (outer === undefined) return five !== undefined ? [five] : reached !== undefined ? [reached] : [];
 	return five === undefined ? [outer] : [outer, five];
 }
 
@@ -229,3 +247,76 @@ export function gaugeLabel(rings: PlanWindow[], now: number = Date.now()): strin
 	});
 	return `Plan usage: ${said.join(", ")}`;
 }
+
+/** A window shorter than a day (a 5-hour one): a pool's inner ring. */
+function shortWindow(window: PlanWindow): boolean {
+	if (window.windowMinutes !== undefined) return window.windowMinutes < 24 * 60;
+	return window.kind === "five_hour" || window.kind.startsWith("five_hour_");
+}
+
+/** A pool of the plan: the windows metered together, the 5-hour one (inner ring) and the week or month (outer). */
+export type PlanPool = {
+	key: string;
+	/** Said above its numbers only when the plan has more than one pool: "Gemini", "Claude/GPT", "Fable". */
+	name: string | undefined;
+	short: PlanWindow | undefined;
+	long: PlanWindow | undefined;
+};
+
+/** A window's pool, from its kind: `five_hour`, `seven_day` and `monthly` are the plan's own; `five_hour_x` and `seven_day_x` are pool x's. */
+function poolKey(window: PlanWindow): string {
+	return window.kind.replace(/^(five_hour|seven_day|monthly)(_|$)/, "") || "";
+}
+
+/** A pool's name as the reading gives it: "Gemini 5h" is Gemini's, "Weekly · Fable" Fable's; else the window's own name ("Opus"). */
+function poolName(window: PlanWindow): string | undefined {
+	const said = window.label?.replace(/^(Weekly|Monthly) · /, "").replace(/ (5h|week|month)$/i, "");
+	if (said !== undefined && said !== "") return said;
+	return poolKey(window) === "" ? undefined : windowName(window);
+}
+
+/**
+ * The plan as the menu's dials show it (owner's pick, 2026-12-09): a dial
+ * per pool, from the reading alone, never per agent. Every 5-hour window at
+ * any share; the week (or the month, or the longest window the login has);
+ * a window the plan names (Fable's, another pool's) whenever it is read;
+ * any other once it nears its limit. Each pool's 5-hour window is its
+ * inner ring and its week or month its outer; the plan's own pool first,
+ * then the others in the reading's order, each named when there are several.
+ */
+export function planPools(plan: PlanUsage | undefined): PlanPool[] {
+	if (plan === undefined) return [];
+	const main = gaugeWindows(plan);
+	const named = (window: PlanWindow) => window.label !== undefined && window.usedPercent !== undefined;
+	const shown = plan.windows.filter((window) => shortWindow(window) || main.includes(window) || named(window) || windowState(window) !== undefined);
+	const pools: PlanPool[] = [];
+	for (const window of shown) {
+		const key = poolKey(window);
+		let pool = pools.find((one) => one.key === key);
+		if (pool === undefined) {
+			pool = { key, name: undefined, short: undefined, long: undefined };
+			pools.push(pool);
+		}
+		pool.name ??= poolName(window);
+		if (shortWindow(window)) pool.short ??= window;
+		else pool.long ??= window;
+	}
+	const first = main[0] === undefined ? undefined : poolKey(main[0]);
+	const ordered = [...pools.filter((pool) => pool.key === first), ...pools.filter((pool) => pool.key !== first)];
+	return ordered.map((pool) => ({ ...pool, name: ordered.length > 1 ? pool.name : undefined }));
+}
+
+/** A window's own short name beside its share: "5h", "Week", "Month", else its name ("Extra"). */
+export function periodName(window: PlanWindow): string {
+	if (shortWindow(window)) return "5h";
+	if (window.kind === "seven_day" || window.kind.startsWith("seven_day_")) return "Week";
+	if (window.kind === "monthly" || window.kind.startsWith("monthly_")) return "Month";
+	return windowName(window);
+}
+
+/** Reached (refused), near (warned or past 80% used), or neither. */
+export function windowState(window: PlanWindow): "reached" | "near" | undefined {
+	if (window.status === "limited") return "reached";
+	return window.status === "warning" || (window.usedPercent ?? 0) >= 80 ? "near" : undefined;
+}
+

@@ -1,5 +1,6 @@
 //! One link for the harnesses that can safely share a process.
 //! Explicit paths preserve the existing nested modules and fixture paths.
+#![allow(clippy::disallowed_methods, reason = "tests start processes freely")]
 
 #[cfg(unix)]
 mod common;
@@ -16,3 +17,5 @@ mod serve;
 mod serve_browser;
 #[path = "update.rs"]
 mod update;
+#[path = "voice_bench.rs"]
+mod voice_bench;

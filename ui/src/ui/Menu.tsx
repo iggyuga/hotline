@@ -8,7 +8,7 @@ import {
 	type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
-import { CheckIcon, ChevronDownIcon } from "../icons";
+import { CheckIcon, ChevronDownIcon, UpDownIcon } from "../icons";
 
 /**
  * The window's one popover: a pull-down's list, the overflow menu, a form's
@@ -56,10 +56,23 @@ function Menu({
 		highlightChecked ? items.findIndex((one) => one.checked && !one.disabled) : -1,
 	);
 
+	/* Placed again after every render: what the menu hangs from can move under it while it is
+	 * open (a row the list sorted elsewhere when its desk's state moved), and the menu follows.
+	 * Only a place that differs is set, so a render that moved nothing settles at once. */
 	useLayoutEffect(() => {
 		const el = root.current;
 		if (!el) return;
 		const at = anchor.getBoundingClientRect();
+		if (style.visibility !== "hidden") {
+			const height = el.offsetHeight;
+			const width = el.offsetWidth;
+			const above = typeof style.top === "number" && style.top < at.top;
+			const top = above ? Math.max(8, at.top - 4 - height) : at.bottom + 4;
+			let left = align === "end" ? at.right - width : at.left;
+			left = Math.min(Math.max(8, left), window.innerWidth - width - 8);
+			if (top !== style.top || left !== style.left) setStyle({ ...style, top, left });
+			return;
+		}
 		const height = el.offsetHeight;
 		const gap = 4;
 		const roomBelow = window.innerHeight - at.bottom - gap - 8;
@@ -76,7 +89,7 @@ function Menu({
 		let left = align === "end" ? at.right - width : at.left;
 		left = Math.min(Math.max(8, left), window.innerWidth - width - 8);
 		setStyle({ top, left, width, maxHeight });
-	}, [anchor, align]);
+	});
 
 	// Focus once the menu is placed: it opens hidden until it is measured,
 	// and a hidden element cannot take focus. Without it, Escape reaches the
@@ -86,7 +99,13 @@ function Menu({
 		if (placed) root.current?.focus({ preventScroll: true });
 	}, [placed]);
 
+	/* The latest close, read when it is called. A new one comes with every render of whatever
+	 * opened the menu; listening again for each, the old listeners' cleanup gave focus back to
+	 * the anchor every time the list behind the menu moved, and the menu's keys stopped working. */
+	const close = useRef(onClose);
+	close.current = onClose;
 	useEffect(() => {
+		const onClose = () => close.current();
 		const away = (event: MouseEvent) => {
 			const target = event.target as Node | null;
 			if (root.current?.contains(target) || anchor.contains(target)) return;
@@ -102,7 +121,7 @@ function Menu({
 			window.removeEventListener("blur", resize);
 			anchor.focus({ preventScroll: true });
 		};
-	}, [anchor, onClose]);
+	}, [anchor]);
 
 	useEffect(() => {
 		root.current
@@ -239,6 +258,7 @@ export function Picker({
 	placeholder,
 	label,
 	field = false,
+	updown = false,
 	disabled = false,
 	onChange,
 }: {
@@ -247,6 +267,8 @@ export function Picker({
 	placeholder: string;
 	label: string;
 	field?: boolean;
+	/** A settings row's choice made in place: up-down chevrons, so it reads apart from a row's › that goes somewhere. */
+	updown?: boolean;
 	disabled?: boolean;
 	onChange(id: string): void;
 }) {
@@ -278,7 +300,7 @@ export function Picker({
 			<button
 				ref={button}
 				type="button"
-				className={`control picker ${field ? "picker-field" : ""}`}
+				className={`control picker ${field ? "picker-field" : ""}${updown ? " picker-updown" : ""}`}
 				aria-label={label}
 				aria-haspopup="menu"
 				aria-expanded={open}
@@ -291,7 +313,7 @@ export function Picker({
 				<span className="picker-label" style={current === undefined && value === "" ? { color: "var(--ink-3)" } : undefined}>
 					{text}
 				</span>
-				<ChevronDownIcon className="picker-chevron" />
+				{updown ? <UpDownIcon className="picker-chevron" /> : <ChevronDownIcon className="picker-chevron" />}
 			</button>
 			{open && button.current && (
 				<Menu anchor={button.current} entries={entries} highlightChecked onClose={() => setOpen(false)} />

@@ -413,6 +413,8 @@ pub(crate) fn entry(job: ScheduledJob) -> ScheduleEntry {
         ended_at: job.ended_at,
         without: job.without,
         skipped: job.skipped,
+        awaiting: None,
+        from_item: job.from_item,
     }
 }
 
@@ -464,6 +466,21 @@ fn should_consider(log: &Log, job: &ScheduledJob) -> bool {
         || !persona_exists(log, &job.persona_id)
 }
 
+/// The jobs to fire at `now`: none while the desk is held after a restore of
+/// a file it did not make (`session/restored.rs`); the person's letting go
+/// wakes the clock.
+pub(super) fn due(room: &Room, jobs: &[ScheduledJob], now: i64) -> Vec<ScheduledJob> {
+    if room.held_after_restore() {
+        return Vec::new();
+    }
+    jobs.iter()
+        .filter(|job| {
+            job.final_firing.is_none() && job.next_at <= now && should_consider(&room.log, job)
+        })
+        .cloned()
+        .collect()
+}
+
 /// Starts the clock. One task for the whole room, holding it weakly so the
 /// room's own end is what stops it.
 pub(super) fn start(room: Weak<Room>, changed: Arc<Notify>) {
@@ -476,15 +493,7 @@ pub(super) fn start(room: Weak<Room>, changed: Arc<Notify>) {
             };
             let jobs = room::schedules(&room.log);
             let now = now_ms();
-            let due: Vec<ScheduledJob> = jobs
-                .iter()
-                .filter(|job| {
-                    job.final_firing.is_none()
-                        && job.next_at <= now
-                        && should_consider(&room.log, job)
-                })
-                .cloned()
-                .collect();
+            let due = due(&room, &jobs, now);
             if !due.is_empty() {
                 for job in due {
                     fire(&room, job);
@@ -673,6 +682,9 @@ fn finish(room: &Room, job_id: &str, slot: Slot) {
         }
     }
     write_or_log(room::append_schedule(&room.log, &next));
+    if next.ended_at.is_some() {
+        room.close_job_loops(&next.persona_id, &next.id, now);
+    }
 }
 
 /// Whether the job firing at `now` ends after this firing: a one-shot, or a
@@ -703,18 +715,22 @@ impl Room {
             brief,
             reminder,
             !crate::wire::commands::from_voice(),
+            None,
         )
     }
 
     /// Creates a job from one of the teammate's built-in tools. The tool is
     /// always scoped to its caller, and cannot choose operator provenance.
+    /// `from_item` is the inbox item that woke the quiet turn making it,
+    /// when one alone did, which the job keeps and its row shows.
     pub(crate) fn schedule_create_agent(
         &self,
         persona_id: &str,
         brief: Brief,
         reminder: bool,
+        from_item: Option<String>,
     ) -> Result<ScheduledJob, String> {
-        self.schedule_create_with_source(persona_id, brief, reminder, false)
+        self.schedule_create_with_source(persona_id, brief, reminder, false, from_item)
     }
 
     fn schedule_create_with_source(
@@ -723,6 +739,7 @@ impl Room {
         brief: Brief,
         reminder: bool,
         operator_created: bool,
+        from_item: Option<String>,
     ) -> Result<ScheduledJob, String> {
         let Brief {
             task,
@@ -836,6 +853,8 @@ impl Room {
             last_post: None,
             ended_at: None,
             final_firing: None,
+            awaiting: None,
+            from_item,
             skipped: None,
         };
         room::append_schedule(&self.log, &job)?;
@@ -896,15 +915,21 @@ impl Room {
         else {
             return;
         };
-        job.ended_at = Some(now_ms());
+        let ended_at = now_ms();
+        job.ended_at = Some(ended_at);
+        job.awaiting = None;
         write_or_log(room::append_schedule(&self.log, &job));
+        self.close_job_loops(&job.persona_id, &job.id, ended_at);
         self.schedule_changed.notify_one();
     }
 
     /// Writes `job` as ended now. The caller holds the schedule guard.
     fn end_job_record(&self, mut job: ScheduledJob) -> Result<ScheduledJob, String> {
-        job.ended_at = Some(now_ms());
+        let ended_at = now_ms();
+        job.ended_at = Some(ended_at);
+        job.awaiting = None;
         room::append_schedule(&self.log, &job)?;
+        self.close_job_loops(&job.persona_id, &job.id, ended_at);
         Ok(job)
     }
 

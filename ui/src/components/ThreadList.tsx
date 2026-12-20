@@ -1,13 +1,15 @@
 import { type RefObject, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import type { RunningSubagent, ScheduleEntry, ThreadSummary } from "../generated/contract";
 import { asideTime, useAsides } from "../asides";
+import { excerptText } from "../excerpt";
 import { usePersonName } from "../room";
-import { ChevronDownIcon } from "../icons";
+import { ChevronDownIcon, ChevronRightIcon } from "../icons";
 import { type ListFilter, type ListItem, type Span, filterOf, filtered, grouped, listItems, markOf, rememberFilter, searched, spans, uncounted, watchFilters } from "../threadList";
 import { MenuButton, onTablistKey } from "../ui/Menu";
 import { Scroll } from "../ui/Scroll";
 import { wire, type RosterEntry } from "../wire";
 import { NeedsYouRow } from "./NeedsYouRow";
+import { SectionRule, SpineHead } from "./thread/Spine";
 import type { ThreadRef } from "./Transcript";
 
 /** What is always one press away over the list, in their order. */
@@ -24,7 +26,7 @@ const KINDS: { filter: ListFilter; word: string }[] = [
 	{ filter: "subagents", word: "Helpers" },
 	{ filter: "jobs", word: "Jobs" },
 	{ filter: "calls", word: "Calls" },
-	{ filter: "pairs", word: "Pairs" },
+	{ filter: "pairs", word: "Conversations" },
 	{ filter: "teammates", word: "From teammates" },
 ];
 
@@ -54,6 +56,7 @@ export function ThreadList({
 	loaded,
 	nameOf,
 	opened,
+	inboxWork,
 	onOpen,
 }: {
 	entry: RosterEntry | null;
@@ -66,6 +69,8 @@ export function ThreadList({
 	nameOf(personaId: string): string | undefined;
 	/** The row a thread was last opened from. */
 	opened: RefObject<string | null>;
+	/** Work threads taking an inbox item started, by key: listed as work threads, not handoffs. */
+	inboxWork?: ReadonlyMap<string, string> | undefined;
 	onOpen(open: ThreadRef): void;
 }) {
 	const root = useRef<HTMLDivElement>(null);
@@ -90,8 +95,8 @@ export function ThreadList({
 			const { seen: _seen, ...unread } = aside;
 			return unread;
 		});
-		return listItems({ rows, runs, jobs, asides: read, listedFor: personaId ?? "", nameOf, personName, now });
-	}, [rows, runs, jobs, asides, personaId, nameOf, personName, now]);
+		return listItems({ rows, runs, jobs, asides: read, listedFor: personaId ?? "", nameOf, personName, now, inboxWork });
+	}, [rows, runs, jobs, asides, personaId, nameOf, personName, now, inboxWork]);
 	const [query, setQuery] = useState("");
 	const [span, setSpan] = useState<Span>("all");
 	/* Earlier and routine, opened in place; a chip pressed folds it again, and its switch starts at All. */
@@ -126,6 +131,7 @@ export function ThreadList({
 			<NeedsYouRow
 				key={item.id}
 				item={item}
+				ownerName={(item.owner === undefined ? undefined : nameOf(item.owner)) ?? entry?.persona.name ?? ""}
 				row={(line) => <Row item={item} line={line} now={now} opened={opened} onOpen={onOpen} />}
 				onOpen={(open) => {
 					opened.current = item.id;
@@ -139,67 +145,69 @@ export function ThreadList({
 	if (entry === null) return <p className="px-4 py-3 text-sm text-ink-3">Pick a teammate to see their threads.</p>;
 	return (
 		<>
-			<div className="list-search">
-				<input
-					type="search"
-					className="field"
-					placeholder="Search threads and asides"
-					aria-label="Search threads and asides"
-					autoComplete="off"
-					spellCheck={false}
-					value={query}
-					onChange={(change) => setQuery(change.target.value)}
-					onKeyDown={(key) => {
-						if (key.key === "Escape") setQuery("");
-					}}
-				/>
-			</div>
-			<fieldset className="list-chips chips" aria-label="Show">
-				{CHIPS.map((chip) => {
-					const count = chip.filter === "needs" ? counts.needs : chip.filter === "live" ? counts.live : undefined;
-					return (
-						<button
-							key={chip.filter}
-							type="button"
-							className="control btn-quiet btn-sm"
-							aria-pressed={filter === chip.filter}
-							data-tone={chip.filter === "needs" && counts.needs > 0 ? "warn" : undefined}
-							onClick={() => rememberFilter(entry.persona.id, chip.filter)}
-						>
-							{chip.word}
-							{count !== undefined && <span className="list-count">{count}</span>}
-						</button>
-					);
-				})}
-				<MenuButton
-					className="control btn-quiet btn-sm"
-					label="Filter by kind"
-					title="Filter by kind"
-					align="start"
-					pressed={KINDS.some((kind) => kind.filter === filter)}
-					entries={KINDS.map((kind) => ({ kind: "item", id: kind.filter, text: kind.word, checked: filter === kind.filter, onSelect: () => rememberFilter(entry.persona.id, kind.filter) }))}
-				>
-					{KINDS.find((kind) => kind.filter === filter)?.word ?? "Kind"}
-					<ChevronDownIcon />
-				</MenuButton>
-			</fieldset>
-			{spans(filter) && (
-				<div className="list-span">
-					<div className="segmented" role="tablist" aria-label="Live or ended" onKeyDown={onTablistKey}>
-						{SPANS.map((one) => (
-							<button key={one.span} type="button" role="tab" className="segment" aria-selected={span === one.span} onClick={() => setSpan(one.span)}>
-								{one.word}
-							</button>
-						))}
-					</div>
+			<SpineHead className="spine-head-list">
+				<div className="list-search">
+					<input
+						type="search"
+						className="field"
+						placeholder="Search threads and asides"
+						aria-label="Search threads and asides"
+						autoComplete="off"
+						spellCheck={false}
+						value={query}
+						onChange={(change) => setQuery(change.target.value)}
+						onKeyDown={(key) => {
+							if (key.key === "Escape") setQuery("");
+						}}
+					/>
 				</div>
-			)}
+				<fieldset className="list-chips chips" aria-label="Show">
+					{CHIPS.map((chip) => {
+						const count = chip.filter === "needs" ? counts.needs : chip.filter === "live" ? counts.live : undefined;
+						return (
+							<button
+								key={chip.filter}
+								type="button"
+								className="control btn-quiet btn-sm"
+								aria-pressed={filter === chip.filter}
+								data-tone={chip.filter === "needs" && counts.needs > 0 ? "warn" : undefined}
+								onClick={() => rememberFilter(entry.persona.id, chip.filter)}
+							>
+								{chip.word}
+								{count !== undefined && count > 0 && <span className="list-count">{count}</span>}
+							</button>
+						);
+					})}
+					<MenuButton
+						className="control btn-quiet btn-sm"
+						label="Filter by kind"
+						title="Filter by kind"
+						align="start"
+						pressed={KINDS.some((kind) => kind.filter === filter)}
+						entries={KINDS.map((kind) => ({ kind: "item", id: kind.filter, text: kind.word, checked: filter === kind.filter, onSelect: () => rememberFilter(entry.persona.id, kind.filter) }))}
+					>
+						{KINDS.find((kind) => kind.filter === filter)?.word ?? "Kind"}
+						<ChevronDownIcon />
+					</MenuButton>
+				</fieldset>
+				{spans(filter) && (
+					<div className="list-span">
+						<div className="segmented" role="tablist" aria-label="Live or ended" onKeyDown={onTablistKey}>
+							{SPANS.map((one) => (
+								<button key={one.span} type="button" role="tab" className="segment" aria-selected={span === one.span} onClick={() => setSpan(one.span)}>
+									{one.word}
+								</button>
+							))}
+						</div>
+					</div>
+				)}
+			</SpineHead>
 			<Scroll>
-				<div ref={root} className="px-2 pb-3">
+				<div ref={root} className="spine-body">
 					{!ready ? null : items.length === 0 ? (
-						<p className="px-2 py-3 text-sm text-ink-3">No threads with {entry.persona.name} yet.</p>
+						<p className="spine-empty">No threads with {entry.persona.name} yet</p>
 					) : shown.length === 0 ? (
-						<p className="px-2 py-3 text-sm text-ink-3">{searching ? "No matches." : "Nothing here."}</p>
+						<p className="spine-empty">{searching ? "No matches" : "Nothing here"}</p>
 					) : (
 						<>
 							<Group title="Needs you" count={groups.needs.length} />
@@ -213,8 +221,10 @@ export function ThreadList({
 							{active && groups.earlier.length > 0 ? (
 								<>
 									<button type="button" className="list-fold" aria-expanded={unfolded} onClick={() => setUnfolded((was) => !was)}>
-										<span>Earlier and routine · {groups.earlier.length}</span>
-										<span>{unfolded ? "Hide" : "Show"}</span>
+										<span className="min-w-0 flex-1">
+											Earlier and routine<span className="list-count"> · {groups.earlier.length}</span>
+										</span>
+										{unfolded ? <ChevronDownIcon /> : <ChevronRightIcon />}
 									</button>
 									{unfolded && groups.earlier.map(row)}
 								</>
@@ -233,17 +243,12 @@ export function ThreadList({
 }
 
 /**
- * A group's heading, when it has rows. Only Needs you and Live are counted:
- * how many wait and how many run are the numbers worth a glance.
+ * A group's heading, when it has rows. It carries no count: how many wait
+ * and how many run are on the chips above, and a number is said once.
  */
 function Group({ title, count, items }: { title: string; count?: number; items?: ListItem[] }) {
 	if ((count ?? items?.length ?? 0) === 0) return null;
-	return (
-		<h3 className="list-group">
-			<span>{title}</span>
-			{count !== undefined && <span>{count}</span>}
-		</h3>
-	);
+	return <SectionRule level={3} className="list-group" title={title} />;
 }
 
 /** A row: the kind's mark, the title over its one line, and the time, with the beat while it runs. */
@@ -268,6 +273,7 @@ function Row({
 				{mark.glyph}
 			</span>
 			<span className="min-w-0 flex-1">
+				{/* The time on the title's line, so the line under it runs the row's width. */}
 				<span className="list-title">
 					<span className="list-title-text">{item.title}</span>
 					{item.notes > 0 && (
@@ -275,15 +281,15 @@ function Row({
 							✎ {item.notes}
 						</span>
 					)}
+					<span className="list-when">
+						{asideTime(item.at, now)}
+						{item.live && <span aria-hidden="true" className="dock-dot beat" data-state="running" />}
+					</span>
 				</span>
 				<span className="list-line">
-					{line}
+					{line === undefined ? line : preview(line)}
 					{item.kind === "note" && item.open !== undefined && " ›"}
 				</span>
-			</span>
-			<span className="list-when">
-				{asideTime(item.at, now)}
-				{item.live && <span aria-hidden="true" className="dock-dot beat" data-state="running" />}
 			</span>
 		</>
 	);
@@ -316,6 +322,12 @@ function Row({
 		</button>
 	);
 }
+
+/** A row's line as one sentence of plain words: its markdown resolved and list marks gone, even where they fell mid-line. */
+const preview = (line: string): string =>
+	excerptText(line)
+		.replace(/(^|[:.;!?])\s*(?:[-*+•]|\d+[.)])\s+/g, (_, before: string) => (before === "" ? "" : `${before} `))
+		.trim();
 
 /** The clock the list's times and countdowns read, ticking every `every` ms. */
 function useNow(every: number): number {

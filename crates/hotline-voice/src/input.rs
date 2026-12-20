@@ -1,12 +1,16 @@
 //! What a call hears: typed words, utterances and audio, checked before any of
 //! it is paid for.
 
+use super::call_room::{Helper, StopWhat, Told};
 use super::ledger::{self, Kind};
+use super::listen::Final;
 use super::settings::VoiceSettings;
 use super::speech::local;
 use super::speech::{self, Clip, SpeechOutput};
 use super::synthesis::own_voice;
-use super::{CallSpeech, Calls, FRONT_LINE, Input, MAX_AUDIO, TranscriptSource, Work, realtime};
+use super::{
+    Call, CallSpeech, Calls, FRONT_LINE, Input, MAX_AUDIO, TranscriptSource, Work, realtime,
+};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hotline_contract::{VoiceInputMode, VoiceState};
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -14,6 +18,9 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
+
+/// What a stop answers when nothing was running on the call.
+pub(crate) const NOTHING_STOPPED: &str = "There's nothing running for me to stop, so nothing was stopped. Tell the person there was nothing to stop.";
 
 impl Calls {
     pub fn input_state(&self, id: &str, speaking: bool) -> Result<(), String> {
@@ -33,6 +40,7 @@ impl Calls {
         mime: &str,
         data: &str,
         duration: u32,
+        silence_ms: Option<u32>,
     ) -> Result<(), String> {
         if !(1..=20_000).contains(&duration) || !matches!(mime, "audio/wav" | "audio/mp4") {
             return Err("Send a WAV or AAC/MP4 utterance lasting at most 20 seconds.".into());
@@ -47,7 +55,7 @@ impl Calls {
             return Err("That voice clip is empty or too large.".into());
         }
         let duration = validate_audio(mime, &bytes, duration)?;
-        self.queue_utterance(id, seq, Some(VoiceInputMode::Audio), |speech| {
+        self.queue_utterance(id, seq, Some(VoiceInputMode::Audio), silence_ms, |speech| {
             Work::Utterance {
                 seq,
                 clip: Clip {
@@ -61,13 +69,45 @@ impl Calls {
     }
 
     /// Only a finalized device transcript enters the paid response pipeline.
-    pub fn text(&self, id: &str, seq: u32, text: &str) -> Result<(), String> {
-        self.queue_text(id, seq, text, TranscriptSource::Device)
+    /// `silence_ms` is how long the client waited after the person stopped
+    /// speaking before it ended the turn, for the turn's timing line.
+    /// On a call the desk ends turns on, these are the final words of the
+    /// turn it committed ([`super::listen`]), timed from its commit.
+    pub fn text(
+        &self,
+        id: &str,
+        seq: u32,
+        text: &str,
+        silence_ms: Option<u32>,
+    ) -> Result<(), String> {
+        let awaited = self.change(id, |call| {
+            Ok(call
+                .listener
+                .as_mut()
+                .map_or(Final::Own, |listener| listener.take_final(seq, text)))
+        })?;
+        match awaited {
+            Final::Own => self.queue_text(id, seq, text, TranscriptSource::Device, silence_ms),
+            Final::Late => Ok(()),
+            Final::Awaited { text, silence_ms } => {
+                self.queue_text(id, seq, &text, TranscriptSource::Device, Some(silence_ms))
+            }
+        }
     }
 
-    /// Admit work to the call's occupant before acknowledging it. Startup
-    /// and model execution happen on that occupant's independent task.
-    pub(crate) async fn work_on_it(&self, id: &str, seq: u32, words: &str) -> Result<(), String> {
+    /// The front's work route: on a call to a teammate, the request goes
+    /// into the teammate's main conversation as the person's line said on
+    /// this call ([`CallRoom::tell_teammate`](super::call_room::CallRoom::tell_teammate)),
+    /// and the call thinks until that turn ends. Its replies are said here
+    /// through [`Calls::delivery`] while the call is up; the turn keeps
+    /// running after it. On a desk call the words go to the call assistant.
+    pub(crate) async fn tell_teammate(
+        &self,
+        id: &str,
+        seq: u32,
+        words: &str,
+        capability: Option<&hotline_tools::capability::CapabilityLease>,
+    ) -> Result<Told, String> {
         if words.trim().is_empty() || words.chars().count() > 8_000 {
             return Err("Work needs between 1 and 8,000 characters.".into());
         }
@@ -78,14 +118,17 @@ impl Calls {
                         .into(),
                 );
             }
-            if call.front.is_none() {
+            if call.front.is_none() && call.local.is_none() {
                 return Err("This call has no live voice.".into());
             }
             if call.state == VoiceState::Held {
                 return Err("Resume the call first.".into());
             }
-            let target = call.target.clone().zip(call.thread.clone());
+            let target = call.target.clone();
             if target.is_some() {
+                capability
+                    .ok_or("This call has no teammate lease.")?
+                    .check()?;
                 call.seq = Some(seq);
                 call.begin_answer(seq);
                 call.words = words.into();
@@ -94,39 +137,127 @@ impl Calls {
             }
             Ok(target)
         })?;
-        let Some((persona, thread)) = target else {
-            return self.queue_text(id, seq, words, TranscriptSource::Front);
+        let Some(persona) = target else {
+            self.queue_text(id, seq, words, TranscriptSource::Front, None)?;
+            return Ok(Told::Started);
         };
-        let result = self.room.call_prompt(&persona, &thread, words).await;
+        let origin = super::Origin {
+            call_id: id.into(),
+            seq,
+            direct: true,
+            front: true,
+        };
+        let result = self
+            .room
+            .tell_teammate(&persona, words, &origin, &self.live_work_instruction(id))
+            .await;
         if result.is_err() {
             let _ = self.change(id, |call| {
-                call.answering = None;
+                if call.answering == Some(seq) {
+                    call.answering = None;
+                    if call.state == VoiceState::Thinking {
+                        call.state(call.resting(), None);
+                    }
+                }
                 Ok(())
             });
         }
         result
     }
 
-    pub(crate) fn stop_work(&self, id: &str) -> Result<String, String> {
-        let (persona, thread, unfinished) = self.change(id, |call| {
+    /// A helper of the teammate's for a separate piece of work, started from
+    /// this call: the teammate's, not the call's, so the call does not wait
+    /// on it and a hang-up leaves it running.
+    pub(crate) async fn start_helper(
+        &self,
+        id: &str,
+        title: &str,
+        words: &str,
+        capability: Option<&hotline_tools::capability::CapabilityLease>,
+    ) -> Result<Helper, String> {
+        if words.trim().is_empty() || words.chars().count() > 8_000 {
+            return Err("Work needs between 1 and 8,000 characters.".into());
+        }
+        let persona = self.change(id, |call| {
+            if call.cards.answered {
+                return Err(
+                    "The caller's answer was already recorded for the card. No work was requested."
+                        .into(),
+                );
+            }
             if call.state == VoiceState::Held {
                 return Err("Resume the call first.".into());
             }
-            Ok((
-                call.target.clone().ok_or("Choose a teammate first.")?,
-                call.thread.clone().ok_or("The call has no thread.")?,
-                call.words.clone(),
-            ))
+            let persona = call
+                .target
+                .clone()
+                .ok_or("A desk call has no helpers: use tell_teammate.")?;
+            capability
+                .ok_or("This call has no teammate lease.")?
+                .check()?;
+            call.activity = Instant::now();
+            Ok(persona)
         })?;
-        self.room.cancel_work(&persona, &thread)?;
-        self.change(id, |call| {
-            call.answering = None;
-            call.state(call.resting(), None);
-            Ok(format!(
-                "Stopped work on {}. Anything not yet completed is left unfinished.",
-                hotline_room::text::clip(&unfinished, 180)
-            ))
-        })
+        self.room.start_helper(&persona, title, words).await
+    }
+
+    /// The person's explicit stop: the main conversation's turn, one helper,
+    /// or all of it. What it answers says what was running and is stopped:
+    /// a stop answered as done when nothing ran was said as "I've stopped."
+    /// on the voice bench.
+    pub(crate) async fn stop_work(&self, id: &str, what: &StopWhat) -> Result<String, String> {
+        let persona = self.change(id, |call| {
+            if call.state == VoiceState::Held {
+                return Err("Resume the call first.".into());
+            }
+            call.target
+                .clone()
+                .ok_or_else(|| "Choose a teammate first.".to_string())
+        })?;
+        let stopped = self.room.stop_work(&persona, what).await?;
+        if matches!(what, StopWhat::Main | StopWhat::All) {
+            self.change(id, |call| {
+                call.answering = None;
+                call.state(call.resting(), None);
+                Ok(())
+            })?;
+        }
+        if stopped.is_empty() {
+            return Ok(match what {
+                StopWhat::Helper(helper) => format!(
+                    "No running helper has the id {:?}, so nothing was stopped. Check the running work before you say anything about it.",
+                    crate::front_prompt::clip_scrubbed(helper, 40)
+                ),
+                StopWhat::Main | StopWhat::All => NOTHING_STOPPED.into(),
+            });
+        }
+        Ok(stopped_line(&stopped))
+    }
+
+    /// What runs for the call's teammate now, fresh from the room: the main
+    /// conversation's turn and each helper, how long each has run and what
+    /// it did last.
+    pub(crate) fn check_work(&self, id: &str) -> Result<String, String> {
+        let persona = self.change(id, |call| {
+            call.target
+                .clone()
+                .ok_or_else(|| "A desk call has no running work of its own.".to_string())
+        })?;
+        let running = self.room.running_work(&persona);
+        Ok(super::front::running_now(
+            &running,
+            Some(chrono::Local::now().timestamp_millis()),
+        ))
+    }
+
+    /// What runs for the call's teammate now, or `None` on a desk call,
+    /// which has no running work of its own.
+    pub(crate) fn running_work(&self, id: &str) -> Option<super::call_room::RunningWork> {
+        let persona = self
+            .change(id, |call| Ok(call.target.clone()))
+            .ok()
+            .flatten()?;
+        Some(self.room.running_work(&persona))
     }
 
     pub(crate) fn record_tool(
@@ -156,6 +287,7 @@ impl Calls {
         seq: u32,
         text: &str,
         source: TranscriptSource,
+        silence_ms: Option<u32>,
     ) -> Result<(), String> {
         if text.len() > 32_000 || text.chars().count() > 8_000 {
             return Err("A voice transcript may contain at most 8,000 characters.".into());
@@ -168,7 +300,7 @@ impl Calls {
             TranscriptSource::Front => None,
             _ => Some(VoiceInputMode::Text),
         };
-        self.queue_utterance(id, seq, input, |speech| Work::Text {
+        self.queue_utterance(id, seq, input, silence_ms, |speech| Work::Text {
             seq,
             text: text.into(),
             source,
@@ -184,60 +316,77 @@ impl Calls {
         id: &str,
         seq: u32,
         input_mode: Option<VoiceInputMode>,
+        silence_ms: Option<u32>,
         work: impl FnOnce(CancellationToken) -> Work,
     ) -> Result<(), String> {
         self.change(id, |call| {
-            match (input_mode, call.front.is_some()) {
-                (Some(_), true) => return Err(FRONT_LINE.into()),
-                (None, false) => return Err("This call has no voice front.".into()),
-                _ => {}
-            }
-            if let Some(input_mode) = input_mode
-                && call.input_mode != input_mode
-            {
-                return Err(match call.input_mode {
-                    VoiceInputMode::Text => {
-                        "This call accepts finalized text, not microphone audio."
-                    }
-                    VoiceInputMode::Audio => {
-                        "This call accepts microphone audio, not device transcripts."
-                    }
-                }
-                .into());
-            }
-            if call.state == VoiceState::Held {
-                return Err("Resume the call before speaking.".into());
-            }
-            if call.seq.is_some_and(|previous| seq <= previous) {
-                return Err("Utterance sequence numbers must rise.".into());
-            }
-            if call.utterance_pending {
-                return Err("The previous utterance is still being handled.".into());
-            }
-            let speech = CancellationToken::new();
-            // A front speaks for itself; only the person's input is heard
-            // and answered by the pipeline's providers.
-            if let Some(input_mode) = input_mode {
-                call.speech_services = self.resolve_speech(input_mode, call.target.as_deref())?;
-            }
-            call.work
-                .try_send(work(speech.clone()))
-                .map_err(|_| "The voice call is busy. Try again shortly.".to_string())?;
-            call.input = None;
-            call.speech.cancel();
-            call.speech = speech;
-            call.deliveries.cancel();
-            call.deliveries = CancellationToken::new();
-            call.stop_streams(false);
-            call.utterance_pending = true;
-            call.first_clip_started = Some(Instant::now());
-            call.waiting_sound = false;
-            call.feedback_at = Some(tokio::time::Instant::now());
-            call.seq = Some(seq);
-            call.activity = Instant::now();
-            call.state(VoiceState::Thinking, None);
-            Ok(())
+            self.queue_on(call, seq, input_mode, silence_ms, work)
         })
+    }
+
+    /// [`Self::queue_utterance`] on a call already in hand.
+    pub(super) fn queue_on(
+        &self,
+        call: &mut Call,
+        seq: u32,
+        input_mode: Option<VoiceInputMode>,
+        silence_ms: Option<u32>,
+        work: impl FnOnce(CancellationToken) -> Work,
+    ) -> Result<(), String> {
+        match (input_mode, call.front.is_some()) {
+            (Some(_), true) => return Err(FRONT_LINE.into()),
+            (None, false) => return Err("This call has no voice front.".into()),
+            _ => {}
+        }
+        if let Some(input_mode) = input_mode
+            && call.input_mode != input_mode
+        {
+            return Err(match call.input_mode {
+                VoiceInputMode::Text => "This call accepts finalized text, not microphone audio.",
+                VoiceInputMode::Audio => {
+                    "This call accepts microphone audio, not device transcripts."
+                }
+            }
+            .into());
+        }
+        if call.state == VoiceState::Held {
+            return Err("Resume the call before speaking.".into());
+        }
+        if call.seq.is_some_and(|previous| seq <= previous) {
+            return Err("Utterance sequence numbers must rise.".into());
+        }
+        if call.utterance_pending {
+            return Err("The previous utterance is still being handled.".into());
+        }
+        // Input for another turn, typed or heard, ends a speculation.
+        call.unspeculate_other(seq, "input");
+        let speech = CancellationToken::new();
+        // A front speaks for itself; only the person's input is heard
+        // and answered by the pipeline's providers.
+        if let Some(input_mode) = input_mode {
+            call.speech_services = self.resolve_speech(input_mode, call.target.as_deref())?;
+        }
+        call.work
+            .try_send(work(speech.clone()))
+            .map_err(|_| "The voice call is busy. Try again shortly.".to_string())?;
+        call.input = None;
+        call.speech.cancel();
+        call.speech = speech;
+        call.deliveries.cancel();
+        call.deliveries = CancellationToken::new();
+        call.stop_streams(false);
+        call.utterance_pending = true;
+        let started = Instant::now();
+        call.first_clip_started = Some(started);
+        call.turn_timing = Some(super::TurnTiming::begin(call, seq, started, silence_ms));
+        call.waiting_sound = false;
+        call.last_spoken_at = None;
+        call.overrun_nudged = false;
+        call.feedback_at = Some(tokio::time::Instant::now());
+        call.seq = Some(seq);
+        call.activity = Instant::now();
+        call.state(VoiceState::Thinking, None);
+        Ok(())
     }
 
     /// A direct call to `target` speaks in that teammate's own voice when it has one.
@@ -294,8 +443,12 @@ impl Calls {
         if self.injected.is_some() {
             return true;
         }
+        // The desk's own model, hearing or speaking, is there while it is installed.
         if speech.id().provider_id == local::PROVIDER_ID {
-            return local::chosen(self.room.speech_root(), Some(&speech.id().model_id)).is_some();
+            let model_id = speech.id().model_id;
+            return local::installed(self.room.speech_root())
+                .iter()
+                .any(|model| model.id == model_id);
         }
         self.login_connected(&speech.id().provider_id, speech.is_subscription())
     }
@@ -320,6 +473,8 @@ impl Calls {
         }
     }
 
+    /// One chunk of a live PCM turn. The last chunk may carry `silence_ms`,
+    /// the pause the client waited for before it ended the turn.
     pub fn audio(
         &self,
         id: &str,
@@ -327,14 +482,10 @@ impl Calls {
         index: u32,
         data: &str,
         last: bool,
+        silence_ms: Option<u32>,
     ) -> Result<(), String> {
-        if data.len() > 32_768 * 4 / 3 + 4 {
-            return Err("A voice audio chunk is too large.".into());
-        }
-        let bytes = STANDARD
-            .decode(data)
-            .map_err(|_| "Voice audio must be standard base64.".to_string())?;
-        if bytes.len() > 32_768 || bytes.len() % 2 != 0 || (bytes.is_empty() && !last) {
+        let bytes = pcm_chunk(data)?;
+        if bytes.is_empty() && !last {
             return Err("Send at most 32 KiB of PCM16 per chunk.".into());
         }
         self.change(id, |call| {
@@ -344,113 +495,167 @@ impl Calls {
             if call.front.is_some() {
                 return Err(FRONT_LINE.into());
             }
-            if call.input_mode != VoiceInputMode::Audio
-                || !call.stream_audio
-                || !call
-                    .speech_services
-                    .stt
-                    .as_ref()
-                    .is_some_and(|s| s.supports_live_input())
-            {
+            if !call.stream_audio || !takes_live_pcm(call) {
                 return Err("This call does not accept live PCM.".into());
             }
             if index == 0 {
-                if bytes.is_empty()
-                    || call.utterance_pending
-                    || call.seq.is_some_and(|previous| seq <= previous)
-                {
-                    return Err("Start a new, increasing voice sequence with audio.".into());
-                }
-                let services =
-                    self.resolve_speech(VoiceInputMode::Audio, call.target.as_deref())?;
-                let stt = services
-                    .stt
-                    .as_ref()
-                    .filter(|s| s.supports_live_input())
-                    .cloned()
-                    .ok_or("The voice provider no longer accepts live PCM.")?;
-                if !self.connected(stt.as_ref()) {
-                    return Err("The voice provider no longer accepts live PCM.".into());
-                }
-                let work_slot = call
-                    .work
-                    .try_reserve()
-                    .map_err(|_| "The voice call is busy. Try again shortly.".to_string())?;
-                self.pay(
-                    Kind::Stt,
-                    ledger::stt_live_usd(&stt.id().provider_id, bytes.len() as f64 / 32_000.0),
-                )?;
-                let (sender, input) = mpsc::channel(32);
-                sender
-                    .try_send(bytes.clone())
-                    .map_err(|_| "The voice input is busy.".to_string())?;
-                let committed = Arc::new(AtomicU32::new(0));
-                let speech = CancellationToken::new();
-                work_slot.send(Work::Live {
-                    seq,
-                    input: Mutex::new(Some(input)),
-                    committed: committed.clone(),
-                    stt: stt.clone(),
-                    speech: speech.clone(),
-                });
-                call.speech.cancel();
-                call.speech = speech;
-                call.deliveries.cancel();
-                call.deliveries = CancellationToken::new();
-                call.stop_streams(false);
-                call.speech_services = services;
-                call.seq = Some(seq);
-                call.utterance_pending = true;
-                call.input = Some(Input {
-                    seq,
-                    index: 1,
-                    bytes: bytes.len(),
-                    sender,
-                    committed,
-                    stt,
-                });
+                self.open_live(call, seq, bytes)?;
             } else {
                 let input = call
                     .input
-                    .as_mut()
+                    .as_ref()
                     .ok_or("There is no live voice input to continue.")?;
                 if input.seq != seq || input.index != index {
                     return Err("Voice audio chunks must arrive in order.".into());
                 }
-                if input.bytes + bytes.len() > 640_000 {
-                    return Err("A voice turn may last at most 20 seconds.".into());
-                }
-                if !bytes.is_empty() {
-                    let slot = input
-                        .sender
-                        .try_reserve()
-                        .map_err(|_| "The live voice input is busy. Call again.".to_string())?;
-                    // No provider work is accepted before its budget reservation.
-                    self.pay(
-                        Kind::Stt,
-                        ledger::stt_live_usd(
-                            &input.stt.id().provider_id,
-                            bytes.len() as f64 / 32_000.0,
-                        ),
-                    )?;
-                    slot.send(bytes.clone());
-                }
-                input.bytes += bytes.len();
-                input.index += 1;
+                self.more_live(call, &bytes)?;
             }
-            call.activity = Instant::now();
             if last {
-                let input = call.input.take().expect("accepted input");
-                input.committed.store(input.bytes as u32, Ordering::SeqCst);
-                drop(input.sender);
-                call.first_clip_started = Some(Instant::now());
-                call.waiting_sound = false;
-                call.feedback_at = Some(tokio::time::Instant::now());
-                call.state(VoiceState::Thinking, None);
+                close_live(call, silence_ms);
             }
             Ok(())
         })
     }
+
+    /// Opens turn `seq` of live PCM with its first audio, `bytes`: the
+    /// listener is resolved again, its first audio paid for and the turn's
+    /// work queued, reading the rest as it comes.
+    pub(super) fn open_live(
+        &self,
+        call: &mut Call,
+        seq: u32,
+        bytes: Vec<u8>,
+    ) -> Result<(), String> {
+        if bytes.is_empty()
+            || call.utterance_pending
+            || call.seq.is_some_and(|previous| seq <= previous)
+        {
+            return Err("Start a new, increasing voice sequence with audio.".into());
+        }
+        let services = self.resolve_speech(VoiceInputMode::Audio, call.target.as_deref())?;
+        let stt = services
+            .stt
+            .as_ref()
+            .filter(|s| s.supports_live_input())
+            .cloned()
+            .ok_or("The voice provider no longer accepts live PCM.")?;
+        if !self.connected(stt.as_ref()) {
+            return Err("The voice provider no longer accepts live PCM.".into());
+        }
+        stt.hears_desk_call(call.desk);
+        let work_slot = call
+            .work
+            .try_reserve()
+            .map_err(|_| "The voice call is busy. Try again shortly.".to_string())?;
+        self.pay(
+            Kind::Stt,
+            ledger::stt_live_usd(&stt.id().provider_id, bytes.len() as f64 / 32_000.0),
+        )?;
+        let (sender, input) = mpsc::channel(32);
+        let length = bytes.len();
+        sender
+            .try_send(bytes)
+            .map_err(|_| "The voice input is busy.".to_string())?;
+        let committed = Arc::new(AtomicU32::new(0));
+        let speech = CancellationToken::new();
+        work_slot.send(Work::Live {
+            seq,
+            input: Mutex::new(Some(input)),
+            committed: committed.clone(),
+            stt: stt.clone(),
+            speech: speech.clone(),
+        });
+        call.speech.cancel();
+        call.speech = speech;
+        call.deliveries.cancel();
+        call.deliveries = CancellationToken::new();
+        call.stop_streams(false);
+        call.speech_services = services;
+        call.seq = Some(seq);
+        call.utterance_pending = true;
+        call.input = Some(Input {
+            seq,
+            index: 1,
+            bytes: length,
+            sender,
+            committed,
+            stt,
+        });
+        call.activity = Instant::now();
+        Ok(())
+    }
+
+    /// More of the open live turn's audio, paid for before it is passed on.
+    pub(super) fn more_live(&self, call: &mut Call, bytes: &[u8]) -> Result<(), String> {
+        let input = call
+            .input
+            .as_mut()
+            .ok_or("There is no live voice input to continue.")?;
+        if input.bytes + bytes.len() > 640_000 {
+            return Err("A voice turn may last at most 20 seconds.".into());
+        }
+        if !bytes.is_empty() {
+            let slot = input
+                .sender
+                .try_reserve()
+                .map_err(|_| "The live voice input is busy. Call again.".to_string())?;
+            // No provider work is accepted before its budget reservation.
+            self.pay(
+                Kind::Stt,
+                ledger::stt_live_usd(&input.stt.id().provider_id, bytes.len() as f64 / 32_000.0),
+            )?;
+            slot.send(bytes.to_vec());
+        }
+        input.bytes += bytes.len();
+        input.index += 1;
+        call.activity = Instant::now();
+        Ok(())
+    }
+}
+
+/// One base64 piece of PCM16: at most 32 KiB, whole samples.
+pub(super) fn pcm_chunk(data: &str) -> Result<Vec<u8>, String> {
+    if data.len() > 32_768 * 4 / 3 + 4 {
+        return Err("A voice audio chunk is too large.".into());
+    }
+    let bytes = STANDARD
+        .decode(data)
+        .map_err(|_| "Voice audio must be standard base64.".to_string())?;
+    if bytes.len() > 32_768 || bytes.len() % 2 != 0 {
+        return Err("Send at most 32 KiB of PCM16 per chunk.".into());
+    }
+    Ok(bytes)
+}
+
+/// Whether the call hears audio with a listener that takes live PCM.
+pub(super) fn takes_live_pcm(call: &Call) -> bool {
+    call.input_mode == VoiceInputMode::Audio
+        && call
+            .speech_services
+            .stt
+            .as_ref()
+            .is_some_and(|s| s.supports_live_input())
+}
+
+/// Ends the open live turn: what it carried is all there is, the listener
+/// finalizes, and the call thinks. `silence_ms` is how long the person had
+/// been quiet when the turn was called over, for the turn's timing line.
+pub(super) fn close_live(call: &mut Call, silence_ms: Option<u32>) {
+    let Some(input) = call.input.take() else {
+        return;
+    };
+    input.committed.store(input.bytes as u32, Ordering::SeqCst);
+    drop(input.sender);
+    let started = Instant::now();
+    call.first_clip_started = Some(started);
+    call.turn_timing = Some(super::TurnTiming::begin(
+        call, input.seq, started, silence_ms,
+    ));
+    call.waiting_sound = false;
+    call.last_spoken_at = None;
+    call.overrun_nudged = false;
+    call.feedback_at = Some(tokio::time::Instant::now());
+    call.state(VoiceState::Thinking, None);
 }
 
 pub fn validate_audio(mime: &str, bytes: &[u8], duration: u32) -> Result<u32, String> {
@@ -591,4 +796,37 @@ pub(super) fn mp4_duration(bytes: &[u8], depth: u8) -> Result<Option<u32>, Strin
         offset = end;
     }
     Ok(duration)
+}
+
+/// What a stop answers with the titles it stopped: each scrubbed and clipped,
+/// since a title is the model's own words and goes back into the front.
+fn stopped_line(stopped: &[String]) -> String {
+    let names: Vec<String> = stopped
+        .iter()
+        .map(|title| format!("{:?}", crate::front_prompt::clip_scrubbed(title, 120)))
+        .collect();
+    format!(
+        "Stopped work on {}. Anything not yet completed is left unfinished.",
+        names.join(", ")
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::stopped_line;
+
+    #[test]
+    fn a_stopped_title_is_said_scrubbed_and_clipped() {
+        let line = stopped_line(&[
+            "Boat count".into(),
+            format!("Push with sk-abc123\n\n{}", "harbour ".repeat(40)),
+        ]);
+        assert!(
+            line.starts_with("Stopped work on \"Boat count\", \"Push with"),
+            "{line}"
+        );
+        assert!(!line.contains("sk-abc123"), "{line}");
+        assert!(!line.contains("\\n"), "{line}");
+        assert!(line.contains('…') && line.len() < 400, "{line}");
+    }
 }

@@ -5,6 +5,7 @@ import { useCookiesRevision } from "../../room";
 import { Chips } from "../../ui/Chips";
 import { wire } from "../../wire";
 import { Favicon } from "../Favicon";
+import { loopbackSite, READABLE } from "../Secrets";
 import { NESTED, RowText } from "./rows";
 
 function reason(error: unknown): string {
@@ -21,10 +22,10 @@ export function endsWords(endsAt: number, now = Date.now()): string {
 
 /**
  * The person's cookies shared with this teammate's browser, its desk
- * browser's or its computer's alike: Add Cookies at the head, then a row a
+ * browser's or its computer's alike: Add cookies at the head, then a row a
  * site. Self-contained, so it can sit wherever the pane puts it. The rows
  * are read when the pane opens; the person's browsers are read only when
- * Add Cookies opens. A card the teammate raised and the person answered
+ * Add cookies opens. A card the teammate raised and the person answered
  * with Use lands here too, so the list follows the tape's cards as well as
  * the room's records.
  */
@@ -71,11 +72,11 @@ export function Cookies({ personaId, disabled }: { personaId: string; disabled: 
 
 	return (
 		<div>
-			<h4 className="label mt-4">Cookies</h4>
+			<h4 className="label">Cookies</h4>
 			<div className="grouped">
 				<button type="button" className="group-row group-row-add" aria-expanded={adding} disabled={disabled} onClick={() => setAdding((was) => !was)}>
 					<PlusIcon />
-					Add Cookies
+					Add cookies
 				</button>
 				{adding && (
 					<AddCookies
@@ -107,7 +108,7 @@ export function Cookies({ personaId, disabled }: { personaId: string; disabled: 
 }
 
 /**
- * Add Cookies, open: a search field and the sites the person is signed
+ * Add cookies, open: a search field and the sites the person is signed
  * into across the sources switched on, each with where it is from. Reading
  * them is the desk's only look into the person's browsers before a press,
  * and it reads site names alone. A press shares the site.
@@ -256,7 +257,10 @@ function SharedRow({
 	return (
 		<>
 			<button type="button" className="group-row group-row-choice w-full text-left" aria-expanded={open} onClick={onToggle}>
-				<Favicon site={lend.site} size={16} />
+				{/* The icon column is kept for a site with no icon, so every site's name stands on the text edge. */}
+				<span className="cookie-site-mark" aria-hidden="true">
+					<Favicon site={lend.site} size={16} />
+				</span>
 				<span className="group-row-text">
 					<span className="group-row-title">
 						{lend.site}
@@ -264,6 +268,8 @@ function SharedRow({
 					</span>
 					<span className={`group-row-detail${error !== null ? " text-danger" : ""}`}>
 						{error ?? (lend.waiting === true ? `From ${lend.browserName} · Not copied yet` : `From ${lend.browserName}`)}
+						{/* A program of the teammate's own can serve a site on this machine, and read what is sent to it. */}
+						{error === null && loopbackSite(lend.site) && ` · ${READABLE}`}
 					</span>
 				</span>
 				{chevron}

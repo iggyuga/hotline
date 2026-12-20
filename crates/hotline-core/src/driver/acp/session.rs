@@ -4,6 +4,118 @@
 
 use super::*;
 
+/// The folder a launch is started in: the teammate's own folder for an
+/// agent's own binary, and for one through `npx` or `uvx` an empty folder
+/// Hotline owns, emptied at each start.
+///
+/// `npx` takes its working folder as a project: it reads that folder's
+/// `.npmrc`, looks in its `node_modules/` and every parent's before its own
+/// cache, and puts their `.bin` folders on the adapter's PATH. Started in the
+/// teammate's folder, which the teammate can write, a planted file would run
+/// as the person, outside the teammate's sandbox, at its next start. `uvx`
+/// read nothing from it when tried, and gets the same rule so that does not
+/// depend on what a later uv reads. The session is still opened on the
+/// teammate's folder (`open_session`).
+///
+/// The folder is emptied in place, not removed and made again: a teammate
+/// can have more than one adapter alive at once (a side thread runs under
+/// the teammate's own id, and a terminal sign-in runs beside the session's
+/// adapter), and removing the folder would pull it out from under the one
+/// already running. Whatever an earlier start or anything else left in it
+/// is exactly what must not be there, so it goes. A link, in its place or
+/// inside it, is removed as a link; nothing is followed out of Hotline's
+/// cache. When the folder cannot be had empty, the start fails: falling
+/// back to the teammate's folder is the one thing this must never do.
+pub(super) fn start_folder(
+    root: &Path,
+    launch: &registry::Launch,
+    persona: &Persona,
+) -> Result<PathBuf, String> {
+    if !registry::through_a_launcher(launch) {
+        return Ok(PathBuf::from(&persona.cwd));
+    }
+    let folder = crate::paths::acp_start_dir(root, &persona.id);
+    let fail = |reason: String| {
+        format!(
+            "Could not make an empty start folder for {}: {reason}",
+            launch.command
+        )
+    };
+    let had = match std::fs::symlink_metadata(&folder) {
+        Ok(found) if found.is_dir() => empty_inside(&folder),
+        // A file or a link. A link to a folder is a directory entry on
+        // Windows, which `remove_file` does not take.
+        Ok(_) => gone(std::fs::remove_file(&folder).or_else(|_| std::fs::remove_dir(&folder)))
+            .and_then(|()| make(&folder)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => make(&folder),
+        Err(error) => Err(error),
+    };
+    had.map_err(|error| fail(error.to_string()))?;
+    // What the start is about to run in is checked as it is now, not taken
+    // from the steps above: another start or anything else may have put
+    // something there since.
+    let real = std::fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir());
+    let empty = real
+        && std::fs::read_dir(&folder)
+            .map_err(|error| fail(error.to_string()))?
+            .next()
+            .is_none();
+    if !empty {
+        return Err(fail("it is not empty".into()));
+    }
+    Ok(folder)
+}
+
+/// Removes each entry inside `folder`, deciding by `symlink_metadata`, which
+/// does not follow a link, so a link is removed as a link and what it points
+/// at is left alone. `remove_dir_all` does not follow the links inside a
+/// folder either. An entry already gone is done: two starts of one teammate
+/// may empty the folder at once.
+fn empty_inside(folder: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)? {
+        let path = match entry {
+            Ok(entry) => entry.path(),
+            Err(error) => {
+                gone(Err(error))?;
+                continue;
+            }
+        };
+        let removed = match std::fs::symlink_metadata(&path) {
+            Ok(found) if found.is_dir() => std::fs::remove_dir_all(&path),
+            Ok(_) => std::fs::remove_file(&path).or_else(|_| std::fs::remove_dir(&path)),
+            Err(error) => Err(error),
+        };
+        gone(removed)?;
+    }
+    Ok(())
+}
+
+/// A removal that found nothing to remove is done: another start of the
+/// same teammate got there first.
+fn gone(result: std::io::Result<()>) -> std::io::Result<()> {
+    match result {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
+}
+
+/// Makes the start folder where nothing is. One a racing start made first
+/// is as good, as long as it is a real folder and not a link.
+fn make(folder: &Path) -> std::io::Result<()> {
+    if let Some(parent) = folder.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(folder) {
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && std::fs::symlink_metadata(folder).is_ok_and(|found| found.is_dir()) =>
+        {
+            Ok(())
+        }
+        other => other,
+    }
+}
+
 impl ChildAgent {
     /// Starts the child in a process group of its own and runs the handshake
     /// over its pipes. [`Driver::start`] bounds the whole of it.
@@ -12,11 +124,24 @@ impl ChildAgent {
         persona: &Persona,
         launch: &registry::Launch,
     ) -> Result<DriverInfo, String> {
-        let mut command = tokio::process::Command::new(&launch.command);
+        let readable = self.teammate.desk_readable();
+        *lock(&self.live.start_notices) = super::antigravity::environment_notice(
+            &self.backend_id,
+            launch,
+            readable.iter().map(|(name, _)| name.as_str()),
+            |name| std::env::var_os(name).is_some(),
+        )
+        .into_iter()
+        .collect();
+        let folder = start_folder(&self.root, launch, persona)?;
+        let mut command = crate::process::command(&launch.command);
         command
             .args(&launch.args)
             .envs(launch.env.iter().cloned())
-            .current_dir(&persona.cwd)
+            // The readable variables its desk shell is granted: a harness
+            // runs as the person, so it is never handed a protected key.
+            .envs(readable)
+            .current_dir(&folder)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
@@ -26,9 +151,10 @@ impl ChildAgent {
 
         #[cfg(windows)]
         crate::process_windows::prepare(&mut command);
-        let mut child = command
-            .spawn()
-            .map_err(|error| format!("Could not start {}: {error}", launch.command))?;
+        let mut child = command.spawn().map_err(|error| {
+            self.live.reached_child.store(true, Ordering::SeqCst);
+            format!("Could not start {}: {error}", launch.command)
+        })?;
         #[cfg(unix)]
         if let Some(id) = child.id() {
             lock(&GROUPS).push(id as libc::pid_t);
@@ -64,8 +190,8 @@ impl ChildAgent {
         self.kill_child();
         lock(&self.live.connection).take();
         registry::mark_started(&self.root, launch, false);
-        let name = registry::known(&self.root, &self.backend_id)
-            .map_or_else(|| self.backend_id.clone(), |backend| backend.name);
+        let name = registry::name_of(&self.root, &self.backend_id)
+            .unwrap_or_else(|| self.backend_id.clone());
         let sentence = format!(
             "{name} didn't start within {} ({}). Check that the command runs in a terminal.{}",
             spoken(bound),
@@ -140,6 +266,8 @@ impl ChildAgent {
         self.prepare_oauth_proxies().await;
         self.check_capability()?;
 
+        // From here a failure is the child's own.
+        self.live.reached_child.store(true, Ordering::SeqCst);
         let initialized = connection
             .send_request(initialize_request())
             .block_task()
@@ -173,8 +301,7 @@ impl ChildAgent {
             // the name it is listed under, and anything else by the title it
             // reports before its name: an adapter's name is its npm package,
             // `@agentclientprotocol/claude-agent-acp`.
-            session.info.agent_name = registry::known(&self.root, &self.backend_id)
-                .map(|backend| backend.name)
+            session.info.agent_name = registry::name_of(&self.root, &self.backend_id)
                 .or_else(|| {
                     initialized.agent_info.as_ref().map(|info| {
                         info.title
@@ -229,15 +356,19 @@ impl ChildAgent {
     /// the folders the person granted, read-only unless a grant says it may be
     /// changed, for every ACP persona, including records that still carry the
     /// old machine reach value. Runtime ACP mode names never affect this choice.
+    /// The root is the directory the person chose: a link there, or another
+    /// directory than the recorded one, is refused, unless the teammate has
+    /// the whole machine.
     pub(super) fn callback_workspace(
         persona: &Persona,
         capability: Option<CapabilityLease>,
     ) -> Result<Workspace, String> {
-        Workspace::open_with_capability(
+        crate::session::root_opener(persona)(
             PathBuf::from(&persona.cwd),
             Reach::Workspace,
             PathBuf::from(&persona.cwd).join(".hotline-tool-output"),
             persona.folders.as_deref().unwrap_or_default(),
+            crate::session::bound_identity(persona),
             capability,
         )
         .map_err(|error| format!("The ACP callback workspace could not be opened: {error}"))
@@ -264,6 +395,9 @@ impl ChildAgent {
         } else {
             Vec::new()
         };
+        // Grok Build started to approve everything is asked to in the session
+        // it opens, too (`modes::session_meta`).
+        let meta = super::modes::session_meta(&self.backend_id, lock(&self.launch).as_ref());
         let previous = persona
             .session_checkpoints
             .iter()
@@ -273,14 +407,22 @@ impl ChildAgent {
         if let Some(previous) = previous {
             let id = SessionId::new(previous.as_str());
             if capabilities.resume {
+                // What the agent says while it reopens the session is no work
+                // it took up by itself: Codex warns here that the session was
+                // recorded under another model, and taken as an activity that
+                // never reports its end, it held the conversation as working,
+                // with its inbox waiting, for five minutes.
+                let reopening = Replay::begin(&self.live.replaying);
                 let resumed = connection
                     .send_request(
                         ResumeSessionRequest::new(id.clone(), cwd.clone())
                             .additional_directories(folders.clone())
-                            .mcp_servers(self.declared_servers()),
+                            .mcp_servers(self.declared_servers())
+                            .meta(meta.clone()),
                     )
                     .block_task()
                     .await;
+                drop(reopening);
                 if let Ok(response) = resumed {
                     self.adopt(
                         id,
@@ -300,7 +442,8 @@ impl ChildAgent {
                     .send_request(
                         LoadSessionRequest::new(id.clone(), cwd.clone())
                             .additional_directories(folders.clone())
-                            .mcp_servers(self.declared_servers()),
+                            .mcp_servers(self.declared_servers())
+                            .meta(meta.clone()),
                     )
                     .block_task()
                     .await;
@@ -324,7 +467,8 @@ impl ChildAgent {
             .send_request(
                 NewSessionRequest::new(cwd)
                     .additional_directories(folders)
-                    .mcp_servers(self.declared_servers()),
+                    .mcp_servers(self.declared_servers())
+                    .meta(meta),
             )
             .block_task()
             .await
@@ -348,6 +492,10 @@ impl ChildAgent {
     async fn open_hotline_endpoint(&self) -> Result<(), String> {
         match mcp::server::serve(self.teammate.clone()).await {
             Ok(served) => {
+                // Only an Antigravity step takes what the endpoint answered, so no other's keeps it.
+                if self.backend_id == super::antigravity::ANTIGRAVITY {
+                    lock(&served.used().answers).keep();
+                }
                 *lock(&self.live.hotline_use) = Some(served.used());
                 *lock(&self.live.served) = Some(served);
                 Ok(())
@@ -406,6 +554,10 @@ impl ChildAgent {
                 continue;
             }
             if mcp::unsupported(server).is_some() && !is_oauth_server(server) {
+                continue;
+            }
+            // Never a second server by the desk's own name, OAuth or not.
+            if hotline_room::mcp_servers::reserved_name(&server.name) {
                 continue;
             }
             declared.push(match &server.transport {
@@ -534,16 +686,28 @@ impl ChildAgent {
         self.live.forget_subagents();
         let mut disposition = Disposition::of(modes.as_ref(), configs.as_deref());
         super::modes::add(&self.backend_id, &mut disposition.modes);
+        // Kept for the agent at Auto: the level is this teammate's launch's.
+        super::efforts::add(&self.backend_id, &mut disposition.configs, None);
         super::models::remember(&self.root, &self.backend_id, &disposition.offer());
-        // A mode the launch says, which the session cannot: Cursor's Run
-        // Everything is its Agent mode started with --force. A session
-        // reopened in another of its modes says that one.
         if let Some(launched) =
-            super::modes::launched_in(&self.backend_id, lock(&self.launch).as_ref())
-            && disposition.current_mode_id.as_deref() == Some(super::modes::CURSOR_AGENT)
+            super::efforts::launched_at(&self.backend_id, lock(&self.launch).as_ref())
+            && let Some(config) = disposition
+                .configs
+                .iter_mut()
+                .find(|config| super::efforts::relaunches(&self.backend_id, &config.id))
         {
-            disposition.current_mode_id = Some(launched.to_string());
+            config.current_id = Some(launched.to_string());
         }
+        // A mode the launch says, which the session cannot: Grok Build's
+        // Always approve is the agent started with its flag. A session
+        // reopened in a mode that does not act says that one.
+        disposition.current_mode_id = super::modes::current(
+            &self.backend_id,
+            super::modes::launched_in(&self.backend_id, lock(&self.launch).as_ref()),
+            disposition.current_mode_id.take(),
+            &disposition.modes,
+        );
+        *lock(&self.live.record) = super::briefing::record(&self.root, &self.backend_id, &id.0);
         let mut session = lock(&self.live.session);
         session.id = Some(id.clone());
         session.model_config = disposition.model_config;
@@ -581,8 +745,8 @@ impl ChildAgent {
             let session = lock(&self.live.session);
             let info = &session.info;
             // A mode the agent is launched in is not one its session is
-            // asked for (Cursor's Run Everything is its Agent, started with
-            // --force); a session launched in one is already in it.
+            // asked for (Grok Build's Always approve is a launch flag); a
+            // session launched in one is already in it.
             let mode = persona
                 .mode_id
                 .clone()
@@ -593,8 +757,16 @@ impl ChildAgent {
                 .as_deref()
                 .map(|id| super::catalog::listed_as(id, &info.models).to_string())
                 .filter(|id| *id != info.current_model_id);
-            let offered = |id: &String, list: &[crate::contract::ConfigChoice], what: &str| {
-                let offered = list.is_empty() || list.iter().any(|one| one.id == *id);
+            // An agent that lists no models may still take one by id; one
+            // that lists no modes has none, and is sent no mode id: an id
+            // the session did not list is dropped and the agent's own
+            // default stands, never a mode it did not offer.
+            let offered = |id: &String,
+                           list: &[crate::contract::ConfigChoice],
+                           what: &str,
+                           none_is_any: bool| {
+                let offered =
+                    (none_is_any && list.is_empty()) || list.iter().any(|one| one.id == *id);
                 if !offered {
                     eprintln!(
                         "[acp] {}'s {what} {id} is not one {} offers now; it opens on the agent's own",
@@ -604,8 +776,8 @@ impl ChildAgent {
                 offered
             };
             (
-                mode.filter(|id| offered(id, &info.modes, "mode")),
-                model.filter(|id| offered(id, &info.models, "model")),
+                mode.filter(|id| offered(id, &info.modes, "mode", false)),
+                model.filter(|id| offered(id, &info.models, "model", true)),
             )
         };
         if let Some(mode) = mode {
@@ -657,11 +829,13 @@ impl ChildAgent {
                     .map(|(id, value)| (id.clone(), value.clone())),
             )
             .filter(|(id, value)| {
-                configs.iter().any(|config| {
-                    config.id == *id
-                        && config.current_id.as_ref() != Some(value)
-                        && config.options.iter().any(|option| option.id == *value)
-                })
+                // A launch effort is already the launch's (`efforts.rs`).
+                !super::efforts::relaunches(&self.backend_id, id)
+                    && configs.iter().any(|config| {
+                        config.id == *id
+                            && config.current_id.as_ref() != Some(value)
+                            && config.options.iter().any(|option| option.id == *value)
+                    })
             })
             .collect()
     }
@@ -698,7 +872,7 @@ impl ChildAgent {
 
     fn apply_configs(&self, configs: &[acp::SessionConfigOption]) {
         let mut session = lock(&self.live.session);
-        apply_configs_to_session(&mut session, configs);
+        apply_configs_to_session(&mut session, &self.backend_id, configs);
     }
 }
 
@@ -726,7 +900,7 @@ async fn connect(
     let task_live = live.clone();
     let task = tokio::spawn(async move {
         let running = Client
-            .builder()
+            .v1()
             .name("Hotline")
             .on_receive_notification(
                 move |notification: RawSessionUpdate, _cx| {
@@ -791,9 +965,10 @@ async fn connect(
 }
 
 /// `session/update` as it comes off the wire, before it is read as one of the
-/// updates the SDK knows. Subagents arrive as ACP's draft subagent updates
-/// (agent-client-protocol#1992), which the SDK does not carry yet, and as
-/// ordinary updates on sessions of their own.
+/// updates the SDK knows. Subagents arrive as ACP's subagent updates
+/// (agent-client-protocol#1992), and from older adapters and Codex's as that
+/// RFD's earlier draft, which the SDK has no type for, and as ordinary
+/// updates on sessions of their own.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize, JsonRpcNotification)]
 #[notification(method = "session/update")]
 #[serde(rename_all = "camelCase")]
@@ -801,11 +976,6 @@ pub(super) struct RawSessionUpdate {
     pub(super) session_id: String,
     pub(super) update: Value,
 }
-
-/// `initialize`, with the capabilities the SDK has no field for yet.
-#[derive(Clone, Debug, serde::Serialize, serde::Deserialize, JsonRpcRequest)]
-#[request(method = "initialize", response = acp::InitializeResponse)]
-pub(super) struct RawInitialize(pub(super) Value);
 
 /// A subagent's comings and goings, as the agent announces them on the
 /// session that started it.
@@ -953,8 +1123,8 @@ pub(super) fn client_meta() -> acp::Meta {
     meta
 }
 
-fn initialize_request() -> RawInitialize {
-    let request = InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
+pub(super) fn initialize_request() -> InitializeRequest {
+    InitializeRequest::new(ProtocolVersion::V1).client_capabilities(
         // Hotline answers file reads and writes on the agent's behalf
         // so an agent that expects an editor to own the files gets
         // one. Login's PTY is desktop-owned, not an agent terminal tool.
@@ -963,19 +1133,19 @@ fn initialize_request() -> RawInitialize {
                 .read_text_file(true)
                 .write_text_file(true))
             .auth(acp::AuthCapabilities::new().terminal(cfg!(unix)))
+            // Subagents shown as sessions of their own, which each become a
+            // run with its own transcript. An agent that does not know the
+            // field keeps showing them as tool calls.
+            .subagents(acp::SubagentCapabilities::new())
+            // ACP's own compaction signal, which says a compaction the agent
+            // runs by itself between turns for what it is (see `compaction`).
+            // An agent that does not know it reports one as a tool call.
+            .session(
+                acp::ClientSessionCapabilities::new()
+                    .compaction(acp::CompactionCapabilities::new()),
+            )
             .meta(client_meta()),
-    );
-    let mut request = serde_json::to_value(request).unwrap_or_default();
-    // Subagents shown as sessions of their own, which each become a run with
-    // its own transcript. An agent that does not know the field keeps
-    // showing them as tool calls.
-    if let Some(capabilities) = request
-        .get_mut("clientCapabilities")
-        .and_then(Value::as_object_mut)
-    {
-        capabilities.insert("subagents".into(), serde_json::json!({}));
-    }
-    RawInitialize(request)
+    )
 }
 
 /// The teammate's granted folders as ACP `additionalDirectories`: absolute
@@ -1073,6 +1243,7 @@ impl Disposition {
                     efforts: None,
                     default_effort: None,
                     fast: None,
+                    speeds: None,
                 })
                 .collect();
             disposition.current_mode_id = Some(state.current_mode_id.0.to_string());
@@ -1125,9 +1296,11 @@ impl Disposition {
                         note: None,
                     });
                 }
-                Some(acp::SessionConfigOptionCategory::ModelConfig)
-                    if is_fast_toggle(&option.id.0, &picker) =>
-                {
+                // Under whatever category the adapter files it: Claude Code's
+                // and older Codex adapters say it is a model setting, Codex's
+                // from 2.x a category of its own (`speed`), which read as no
+                // fast mode at all.
+                Some(_) if is_fast_toggle(&option.id.0, &picker) => {
                     disposition.configs.push(crate::contract::SessionConfig {
                         id: option.id.0.to_string(),
                         name: option.name.clone(),
@@ -1158,6 +1331,7 @@ impl Disposition {
 /// reflected without disturbing a dedicated runtime mode or model picker.
 pub(super) fn apply_configs_to_session(
     session: &mut Session,
+    backend_id: &str,
     configs: &[acp::SessionConfigOption],
 ) {
     let disposition = Disposition::of(None, Some(configs));
@@ -1187,7 +1361,8 @@ pub(super) fn apply_configs_to_session(
         session.info.current_mode_id = None;
         session.info.mode_label = None;
     }
-    session.info.configs = disposition.configs;
+    let before = std::mem::replace(&mut session.info.configs, disposition.configs);
+    super::efforts::keep(backend_id, &before, &mut session.info.configs);
 }
 
 /// A model setting that is fast mode, as the adapters offer it to a client
@@ -1237,6 +1412,7 @@ fn choices_of(select: &acp::SessionConfigSelect) -> Vec<crate::contract::ConfigC
             efforts: None,
             default_effort: None,
             fast: None,
+            speeds: None,
         })
         .collect()
 }

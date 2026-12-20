@@ -19,7 +19,7 @@ const { OpenFull, SaidBy } = await import("../src/components/Sheet");
 const { FullView } = await import("../src/components/FullView");
 const { agoOf, Speakers } = await import("../src/ui/OpenBand");
 const { lit, mermaidConfig, factOf } = await import("../src/components/Mermaid");
-const { dockBack } = await import("../src/dock");
+const { pageBack } = await import("../src/menu");
 type FullObject = import("../src/components/Sheet").FullObject;
 
 let act: typeof import("react").act;
@@ -532,8 +532,21 @@ describe("the open view", () => {
 		expect(agoOf(now - 5 * 86_400_000, now)).not.toMatch(/ago|yesterday/);
 	});
 
-	test("Escape in the pane steps from a thread to the list, then out", () => {
-		expect(dockBack({ open: { thread: { kind: "side", key: "t1" }, title: "Load test" } })).toEqual({ open: null });
-		expect(dockBack({ open: null })).toBeNull();
+	test("Escape on a page of the menu steps back to where it was opened, then to the menu", () => {
+		expect(pageBack({ kind: "inbox", item: "i1", from: { kind: "settings" } })).toEqual({ kind: "settings" });
+		expect(pageBack({ kind: "inbox", item: "i1" })).toEqual({ kind: "inbox" });
+		expect(pageBack({ kind: "inbox" })).toBeNull();
+		expect(pageBack({ kind: "search" })).toBeNull();
+	});
+
+	test("Back from the one Agent page is the menu", () => {
+		expect(pageBack({ kind: "model" })).toBeNull();
+	});
+
+	test("a page under Settings steps back to Settings' first page, and that one to the menu", () => {
+		for (const section of ["folders", "computer", "secrets", "tools", "schedules"] as const) expect(pageBack({ kind: "settings", section })).toEqual({ kind: "settings" });
+		expect(pageBack({ kind: "settings" })).toBeNull();
+		// A message opened from a job on the Schedules page goes back to that page.
+		expect(pageBack({ kind: "inbox", item: "i1", from: { kind: "settings", section: "schedules" } })).toEqual({ kind: "settings", section: "schedules" });
 	});
 });

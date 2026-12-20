@@ -8,8 +8,17 @@
 //! none of them opens the room itself, so none of them contends for its lock.
 //! See `docs/serve.md`.
 
+// Tests start processes freely: the console-window rule (clippy.toml) is for
+// what the app starts, and a test never runs in it.
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests start processes freely")
+)]
+
 mod update;
 
+#[cfg(unix)]
+mod backup;
 #[cfg(unix)]
 mod door;
 #[cfg(unix)]
@@ -38,6 +47,9 @@ usage:
   hotline links [--data <dir>]
   hotline unlink <desk-id> [--data <dir>]
   hotline wire <command> [--data <dir>] < params.json
+  hotline backup [<file>] [--data <dir>]
+  hotline restore <file> [--yes] [--data <dir>]
+  hotline restore --release [--data <dir>]
 
 `--data` defaults to HOTLINE_DATA_DIR, then the platform's data directory. With
 neither, and no desk running in that directory, status, pair, devices, revoke,
@@ -45,7 +57,13 @@ links, unlink and wire use the room of the hotline service on this machine.
 `wire` reads the command's params as JSON on stdin, never from arguments,
 so a secret in them does not reach shell history or the process list.
 `--capabilities` is remembered in serve.json in the data directory; without it,
-a server runs what it ran last, and agents,relay the first time.";
+a server runs what it ran last, and agents,relay the first time.
+`backup` writes one .hotlinebackup file of the desk's teammates, conversations
+and settings, never its secrets; a running desk writes it itself. `restore`
+needs the desk stopped, asks before replacing anything unless given --yes,
+and first saves the desk as it was under backups/ in its data directory. A file
+this desk did not make comes back with no grants, and its teammates held until
+`restore --release`. Run both as the account the desk runs as.";
 
 /// The desk with no window is a Unix service: it stops on SIGTERM and keeps
 /// its files owner-only. On Windows, the Hotline app is the desk.
@@ -65,8 +83,57 @@ fn main() -> ExitCode {
     ExitCode::FAILURE
 }
 
+/// The speech engine's onnxruntime writes "cpuid_info warning: Unknown CPU
+/// vendor" to stderr from a C++ static initializer, on a CPU it has no name
+/// for (an ARM VM on a Mac): before `main`, so on every command, and where no
+/// logging setting reaches it. stderr points at /dev/null from before those
+/// initializers until `main` starts; `.init_array.00099` is sorted ahead of
+/// the plain `.init_array` they are in. A test binary has no `main` of ours to
+/// put stderr back, so it is left alone. With `HOTLINE_EARLY_STDERR` set to
+/// anything stderr is left alone too, so a crash before `main` can be read.
+#[cfg(all(target_os = "linux", not(test)))]
+mod hush {
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    static STDERR: AtomicI32 = AtomicI32::new(-1);
+
+    #[used]
+    #[unsafe(link_section = ".init_array.00099")]
+    static BEFORE_MAIN: extern "C" fn() = {
+        extern "C" fn away() {
+            // SAFETY: descriptor calls on this process's own stderr, and a read of its
+            // environment, before any thread exists.
+            unsafe {
+                if !libc::getenv(c"HOTLINE_EARLY_STDERR".as_ptr()).is_null() {
+                    return;
+                }
+                let null = libc::open(c"/dev/null".as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
+                let saved = libc::fcntl(2, libc::F_DUPFD_CLOEXEC, 3);
+                if null >= 0 && saved >= 0 && libc::dup2(null, 2) >= 0 {
+                    STDERR.store(saved, Ordering::Relaxed);
+                }
+                libc::close(null);
+            }
+        }
+        away
+    };
+
+    pub fn back() {
+        let saved = STDERR.swap(-1, Ordering::Relaxed);
+        if saved >= 0 {
+            // SAFETY: `saved` is the stderr this process started with, which `away` kept open.
+            unsafe {
+                libc::dup2(saved, 2);
+                libc::close(saved);
+            }
+        }
+    }
+}
+
 #[cfg(unix)]
 fn main() -> ExitCode {
+    #[cfg(all(target_os = "linux", not(test)))]
+    hush::back();
     let mut args: Vec<String> = std::env::args().skip(1).collect();
     if args == ["--version"] {
         println!("hotline {}", env!("CARGO_PKG_VERSION"));
@@ -148,6 +215,16 @@ fn main() -> ExitCode {
         "revoke" if args.len() == 1 => remote::revoke(&room(), &args[0]),
         "links" if args.is_empty() => remote::links(&room()),
         "unlink" if args.len() == 1 => remote::unlink(&room(), &args[0]),
+        "backup" if args.len() <= 1 => backup::backup(&room(), args.first().map(String::as_str)),
+        "restore" => {
+            let yes = take_flag(&mut args, "--yes");
+            let release = take_flag(&mut args, "--release");
+            match (args.as_slice(), release) {
+                ([], true) if !yes => backup::release(&room()),
+                ([file], false) => backup::restore(&room(), file, yes),
+                _ => usage("restore takes one backup file, or --release alone"),
+            }
+        }
         "status" if args.is_empty() => door::status(&room()),
         "wire" if args.len() == 1 => door::wire(&room(), &args[0]),
         "help" | "--help" | "-h" => {

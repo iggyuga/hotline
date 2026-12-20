@@ -3,6 +3,8 @@
 //
 //   node capture.mjs [--room DIR] [--hotline BIN] [--ui URL] [--only NAME,NAME]
 //   node capture.mjs frame IMAGE OUT [--title TITLE]
+//   node capture.mjs serve [--room DIR] [--hotline BIN]
+//   node capture.mjs compose [OUT] [--page HTML] [--width PX]
 //
 // The first form takes every shot in shots.json (`--only` names the ones to retake, by
 // their file's name without its extension). It never opens the room it is
@@ -16,6 +18,11 @@
 //
 // The second form frames an image that already exists, such as a still of a
 // teammate's computer, in a window with a title bar.
+//
+// The third makes the same cut copy and keeps its desk up until it is stopped
+// (Ctrl-C), for a capture this script does not take, such as a phone paired to
+// the copy: it says where the copy's room is, so `hotline pair --json --data`
+// can invite the phone, then stops the desk and removes the copy on the way out.
 import { spawn, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import net from "node:net";
@@ -124,7 +131,7 @@ async function serve(hotline, room) {
 		if (desk.exitCode !== null) break;
 		if (fs.existsSync(doorFile)) {
 			try {
-				return { desk, door: JSON.parse(fs.readFileSync(doorFile, "utf8")) };
+				return { desk, port, door: JSON.parse(fs.readFileSync(doorFile, "utf8")) };
 			} catch {
 				// The core is still writing it.
 			}
@@ -203,7 +210,10 @@ async function shoot(browser, ui, door, roster, shot) {
 		const teammate = roster.find((entry) => entry.name === shot.teammate);
 		const names = Object.fromEntries(roster.map((entry) => [entry.id, entry.name]));
 		await page.evaluate(async ({ teammate, names, phase, seconds }) => {
-			const voice = await import("/src/voice/call.ts");
+			// The window's own copy of the module: a dev server that has reloaded it since it started
+			// serves it under a stamped address, and the bare one would be a second copy the window never reads.
+			const loaded = performance.getEntriesByType("resource").map((entry) => entry.name).find((name) => new URL(name).pathname === "/src/voice/call.ts");
+			const voice = await import(loaded ?? "/src/voice/call.ts");
 			voice.Call.prototype.start = async () => {};
 			const call = await voice.startCall((id) => names[id], { personaId: teammate.id, name: teammate.name, avatarHash: teammate.avatarHash });
 			call.set({ phase, clock: { base: seconds * 1000, since: null } });
@@ -216,11 +226,8 @@ async function shoot(browser, ui, door, roster, shot) {
 		}, { teammate, names, phase: shot.call.phase ?? "speaking", seconds: shot.call.seconds ?? 0 });
 		await page.waitForTimeout(1500);
 	}
-	await page
-		.locator(`button[aria-label^="${shot.teammate}: "][aria-label*="·"]`)
-		.first()
-		.waitFor({ timeout: 30_000 })
-		.catch(() => console.log(`${shot.teammate}'s model had not arrived; the capture shows its id.`));
+	// What runs the teammate is said in the menu now, on its Model row, not in the band: the
+	// tape and the roster's line are what a shot waits for, and they have arrived by here.
 	// The tape grows as what it shows arrives (a picture at its end loads once it is near), so the
 	// scroll is set twice: the second time against the tape's settled height.
 	for (let pass = 0; pass < 2; pass++) {
@@ -234,6 +241,9 @@ async function shoot(browser, ui, door, roster, shot) {
 	// keeps that many CSS pixels of the tape above it), for a window whose width changes how far
 	// from the end a moment sits. The tape draws its past as it is scrolled back to, so the
 	// search climbs a few screens at a time until the line is there.
+	// The tape follows its newest line when something arrives in it, which undoes the seat: a step
+	// that finds the line gone seats it again.
+	let seatTop = async () => {};
 	if (shot.top) {
 		const seat = ({ text, above }) => {
 			const tapes = [...document.querySelectorAll(".scroller")].sort((a, b) => b.scrollHeight - a.scrollHeight);
@@ -247,37 +257,71 @@ async function shoot(browser, ui, door, roster, shot) {
 			tape.scrollTop += line.getBoundingClientRect().top - tape.getBoundingClientRect().top - 12 - above;
 			return "seated";
 		};
-		let state = "climbing";
-		for (let climb = 0; climb < 200 && state === "climbing"; climb++) {
-			state = await page.evaluate(seat, { text: shot.top, above: shot.above ?? 0 });
-			await page.waitForTimeout(state === "seated" ? 800 : 250);
-		}
-		if (state !== "seated") throw new Error(`No line of the tape reads "${shot.top}"`);
+		seatTop = async () => {
+			let state = "climbing";
+			for (let climb = 0; climb < 200 && state === "climbing"; climb++) {
+				state = await page.evaluate(seat, { text: shot.top, above: shot.above ?? 0 });
+				await page.waitForTimeout(state === "seated" ? 800 : 250);
+			}
+			if (state !== "seated") throw new Error(`No line of the tape reads "${shot.top}"`);
+		};
+		await seatTop();
 	}
 	// `rewrite` shortens a line of the tape for the page: each entry's `find` is replaced in the
 	// tape's text by its `replace`. It is for the owner's own words, when a shot shows a message
 	// that ran on past the point it makes; a teammate's words are shown as said.
 	for (const { find, replace } of shot.rewrite ?? []) {
-		const hits = await page.evaluate(({ find, replace }) => {
-			const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
-			let count = 0;
-			for (let node = walker.nextNode(); node; node = walker.nextNode()) {
-				if (!node.nodeValue.includes(find)) continue;
-				node.nodeValue = node.nodeValue.replace(find, replace);
-				count++;
+		// The line may still be on its way in when the shot gets here, so it is looked for a few times.
+		let hits = 0;
+		for (let tries = 0; tries < 20 && hits === 0; tries++) {
+			hits = await page.evaluate(({ find, replace }) => {
+				const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+				let count = 0;
+				for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+					if (!node.nodeValue.includes(find)) continue;
+					node.nodeValue = node.nodeValue.replace(find, replace);
+					count++;
+				}
+				return count;
+			}, { find, replace });
+			if (hits === 0) {
+				await page.waitForTimeout(250);
+				if (tries % 5 === 4) await seatTop();
 			}
-			return count;
-		}, { find, replace });
-		if (hits === 0) throw new Error(`Nothing on the tape reads "${find}"`);
+		}
+		if (hits === 0) {
+			// Say what is there instead: the words nearest the ones looked for, as the window has them.
+			const near = await page.evaluate((words) => {
+				const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+				const found = [];
+				for (let node = walker.nextNode(); node; node = walker.nextNode()) if (node.nodeValue.includes(words)) found.push(node.nodeValue.slice(0, 300));
+				return found;
+			}, find.trim().split(" ").slice(0, 3).join(" "));
+			const seen = path.join(os.tmpdir(), "hotline-showcase-miss.png");
+			await page.screenshot({ path: seen });
+			throw new Error(`Nothing on the tape reads "${find}". Lines with its first words: ${JSON.stringify(near)}. The window as it stood: ${seen}`);
+		}
 	}
 	if (shot.open) {
 		await page.getByText(shot.open, { exact: false }).first().click();
 		await page.waitForTimeout(2500);
 	}
 	// Then whatever the shot opens, in order: a menu, an entry in it, a panel.
+	// A step may instead bring a line of what is open to the top of its own scroll (`seat`, by its text).
 	for (const step of shot.clicks ?? []) {
-		await (step.text ? page.getByText(step.text, { exact: true }) : page.locator(step.selector)).first().click();
+		if (step.seat) await page.getByText(step.seat, { exact: true }).first().evaluate((el) => el.scrollIntoView({ block: "start" }));
+		else await (step.text ? page.getByText(step.text, { exact: true }) : page.locator(step.selector)).first().click();
 		await page.waitForTimeout(1500);
+	}
+	// A pane opened beside the tape narrows it, and the line seated at its top moves, either way: the
+	// tape goes back to its end and the line is climbed to again.
+	if (shot.top && shot.clicks) {
+		await page.evaluate(() => {
+			const tapes = [...document.querySelectorAll(".scroller")].sort((a, b) => b.scrollHeight - a.scrollHeight);
+			tapes[0].scrollTop = tapes[0].scrollHeight;
+		});
+		await page.waitForTimeout(800);
+		await seatTop();
 	}
 	// It shows only because the tape is scrolled back; the mouse goes where it hovers nothing. A shot
 	// may hide more by name: a key whose content the copy cannot load, such as a model whose
@@ -285,7 +329,9 @@ async function shoot(browser, ui, door, roster, shot) {
 	// The copy may be setting a computer up while the shot is taken, a teammate's side thread is a
 	// story of its own, a screen the tape's past links to is not on, and the plan gauge is how much
 	// of the owner's subscription this week has used: none of those keys is the page's.
-	const hidden = ['button[aria-label="Jump to the latest"]', '[role="progressbar"]', '[aria-label^="Side thread:"]', '[aria-label="Open the teammate\'s computer"]', ".plan-gauge", ...(shot.hide ?? [])];
+	// The rail's updates notice is this machine's agents and how far behind they are, and the plan's
+	// meters at the menu's foot are the owner's own use: neither is the page's.
+	const hidden = ['button[aria-label="Jump to the latest"]', '[role="progressbar"]', '[aria-label^="Side thread:"]', '[aria-label="Open the teammate\'s computer"]', ".plan-gauge", ".plan-foot", 'section[aria-label="Updates"]', ...(shot.hide ?? [])];
 	await page.addStyleTag({ content: `${hidden.join(", ")} { display: none !important; }` });
 	await page.mouse.move(width / 2, height - 20);
 	await page.waitForTimeout(400);
@@ -386,12 +432,63 @@ function imageSize(file) {
 	throw new Error(`${file} is not a PNG; convert it first (dwebp in.webp -o in.png).`);
 }
 
+// A provider named in `keys` gets a placeholder key in the copy, so the window names its
+// models from the bundled catalogue (a teammate's chip reads "Grok 4.7 · High") where the
+// room's real key stayed in its vault. Nothing runs on it: no session is started here.
+// A desk that asks the provider about a key refuses the placeholder; the shots go on
+// without it, and a chip names that provider's model by its id.
+function placeholderKeys(hotline, room, keys) {
+	for (const providerId of keys) {
+		try {
+			execFileSync(hotline, ["wire", "credential.create", "--data", room], { input: JSON.stringify({ providerId, label: providerId, secret: "placeholder" }), stdio: ["pipe", "ignore", "ignore"] });
+		} catch {
+			console.warn(`the desk refused a placeholder ${providerId} key; its models are named by id`);
+		}
+	}
+}
+
+async function keepServing(named) {
+	const { cut, keys = [] } = JSON.parse(fs.readFileSync(path.join(HERE, "shots.json"), "utf8"));
+	const roomSource = path.resolve(named.room ?? path.join(REPO, ".hotline-dev"));
+	const { copy, room } = copyRoom(roomSource, Date.parse(cut));
+	const hotline = path.resolve(named.hotline ?? path.join(REPO, "target/debug/hotline"));
+	const { desk, port } = await serve(hotline, room);
+	placeholderKeys(hotline, room, keys);
+	console.log(`serving the copy cut at ${cut} on https://127.0.0.1:${port}`);
+	console.log(`its room: ${room}`);
+	console.log(`pair a phone: ${hotline} pair --json --data ${room}`);
+	console.log("Ctrl-C stops the desk and removes the copy.");
+	await new Promise((resolve) => {
+		process.once("SIGINT", resolve);
+		process.once("SIGTERM", resolve);
+		desk.once("exit", resolve);
+	});
+	await stop(desk);
+	fs.rmSync(copy, { recursive: true, force: true });
+	console.log("stopped");
+}
+
 async function main() {
 	const { named, plain } = options(process.argv.slice(2));
+	if (plain[0] === "serve") return keepServing(named);
 	const browser = await chromium.launch().catch((error) => {
 		throw new Error(`No Chromium for Playwright (${error.message.split("\n")[0]}); run \`bunx playwright-core install chromium\`.`);
 	});
 	try {
+		if (plain[0] === "compose") {
+			// compose.html at a device scale of 2: the window and the phones keep their own pixels.
+			const out = path.resolve(plain[1] ?? path.join(REPO, "assets/hotline-desktop-phone.webp"));
+			const page = await browser.newPage({ viewport: { width: 1920, height: 1080 }, deviceScaleFactor: 2 });
+			await page.goto(pathToFileURL(path.resolve(HERE, named.page ?? "compose.html")).href);
+			await page.waitForTimeout(1000);
+			// The picture is the page's own size, and what the page leaves clear stays clear.
+			const size = await page.evaluate(() => ({ width: document.body.offsetWidth, height: document.body.offsetHeight }));
+			await page.setViewportSize(size);
+			write(await page.screenshot({ omitBackground: true }), out, named.width ? Number(named.width) : undefined);
+			await page.close();
+			console.log(`composed ${out}`);
+			return;
+		}
 		if (plain[0] === "frame") {
 			const [, image, out] = plain;
 			const { png, width, height } = imageSize(image);
@@ -410,16 +507,11 @@ async function main() {
 		const hotline = path.resolve(named.hotline ?? path.join(REPO, "target/debug/hotline"));
 		const { desk, door } = await serve(hotline, room);
 		try {
-			// A provider named in `keys` gets a placeholder key in the copy, so the window names its
-			// models from the bundled catalogue (a teammate's chip reads "Grok 4.7 · High") where the
-			// room's real key stayed in its vault. Nothing runs on it: no session is started here.
-			for (const providerId of keys) {
-				execFileSync(hotline, ["wire", "credential.create", "--data", room], { input: JSON.stringify({ providerId, label: providerId, secret: "placeholder" }) });
-			}
+			placeholderKeys(hotline, room, keys);
 			const only = named.only ? new Set(named.only.split(",")) : null;
 			for (const shot of shots) {
 				const out = path.resolve(HERE, shot.out);
-				if (only && !only.has(path.basename(out, ".webp"))) continue;
+				if (only && !only.has(path.basename(out, path.extname(out)))) continue;
 				const framed =
 					shot.kind === "browser"
 						? await frame(browser, await shootBrowser(browser, ui, roomSource, shot), 1280, `${shot.teammate}'s browser`, 2)

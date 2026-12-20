@@ -7,14 +7,15 @@ import { installDom } from "./dom";
 
 // Rendering needs the shell's platform and motion preference, not a live desk.
 Object.assign(globalThis, { window: { matchMedia: () => ({ matches: false }) } });
-const { Dock } = await import("../src/components/Dock");
+const { ThreadPage } = await import("../src/components/ThreadPage");
+const { MenuPageView } = await import("../src/components/MenuPages");
 const { replaceDesks, wireFor } = await import("../src/desks");
 const { rememberFilter } = await import("../src/threadList");
 
 const persona = (id: string, name: string): Persona => ({
 	id, name, goal: "", backendId: "hotline", cwd: `/work/${id}`,
 	mcpPolicy: { mode: "none", serverIds: [] }, skillPolicy: { mode: "none", names: [] },
-	backgroundWork: false, allowedSenders: [], sessionCheckpoints: [], createdAt: 1, updatedAt: 1,
+	backgroundWork: false, sessionCheckpoints: [], createdAt: 1, updatedAt: 1,
 });
 const goldie = persona("goldie", "Goldie");
 const quill = persona("quill", "Quill");
@@ -198,65 +199,29 @@ describe("an aside in a conversation", () => {
 	});
 });
 
-describe("Threads in the teammate's menu", () => {
-	test("stands between Threads and Remove with how many are new", async () => {
-		const { teammateActions } = await import("../src/components/Conversation");
-		const { ModelPicker } = await import("../src/components/ModelPicker");
-		const done: string[] = [];
-		const actions = (unseen: number) =>
-			teammateActions({
-				inspectorOpen: false,
-				chapterBusy: false,
-				unseen,
-				onToggleInspector: () => {},
-				onStartChapter: () => {},
-				onOpenThreadList: () => done.push("threads"),
-				onDelete: () => {},
-			});
-		const render = (unseen: number) =>
-			act(async () => {
-				root.render(
-					<ModelPicker
-						choices={[{ id: "m", name: "Sonnet" }]}
-						modelId="m"
-						effort={null}
-						label="Model"
-						onModel={() => {}}
-						onEffort={() => {}}
-						teammate={{ name: "Quill", goal: "", working: false, face: () => <span />, actions: actions(unseen) }}
-					/>,
-				);
-			});
-		await render(3);
-		await act(async () => container.querySelector<HTMLButtonElement>("button.model-pill")!.click());
-		const items = () => [...document.querySelectorAll<HTMLElement>('[role="menu"] .menu-item .menu-item-text')].map((one) => one.textContent);
-		// Asides are rows of the Threads list: its menu item counts the new ones, and there is no second item.
-		expect(items().slice(-4)).toEqual(["Settings", "New chapter", "Threads3 new", "Remove"]);
-		const threads = [...document.querySelectorAll<HTMLButtonElement>('[role="menu"] .menu-item')].find((one) => one.textContent?.startsWith("Threads"))!;
-		await act(async () => threads.click());
-		expect(done).toEqual(["threads"]);
-		await render(0);
-		await act(async () => container.querySelector<HTMLButtonElement>("button.model-pill")!.click());
-		expect(items()).toContain("Threads");
-		expect(items()).not.toContain("Asides");
-	});
-});
+
 
 describe("the notes in the Threads list", () => {
 	async function showNotes(roster: RosterEntry[], states: unknown[] = []) {
 		rememberFilter(roster[1]!.persona.id, "teammates");
 		await act(async () => {
 			root.render(
-				<Dock
-					state={{ open: null }}
-					onState={(next) => states.push(next)}
-					onClose={() => {}}
-					onOpenTeammate={() => {}}
+				<MenuPageView
+					page={{ kind: "threads" }}
 					entry={roster[1]!}
 					roster={roster}
-					width={360}
-					onWidth={() => {}}
-					overlay={false}
+					jobs={[]}
+					models={[]}
+					onPage={() => {}}
+					onBack={() => {}}
+					onSaid={() => {}}
+					onProviders={() => {}}
+					onOpenThread={(open) => states.push({ open })}
+					onOpenTeammateThread={() => {}}
+					onFollowUp={() => {}}
+					onGoToCard={() => {}}
+					onAskLoop={() => {}}
+					onDeleted={() => {}}
 				/>,
 			);
 		});
@@ -316,16 +281,13 @@ describe("a work thread's header", () => {
 	async function showThread(roster: RosterEntry[]) {
 		await act(async () => {
 			root.render(
-				<Dock
-					state={{ open: { thread: release, title: "release 0.11.1" } }}
-					onState={() => {}}
-					onClose={() => {}}
-					onOpenTeammate={() => {}}
+				<ThreadPage
+					open={{ thread: release, title: "release 0.11.1" }}
 					entry={roster[0]!}
 					roster={roster}
-					width={360}
-					onWidth={() => {}}
-					overlay={false}
+					onOpen={() => {}}
+					onBack={() => {}}
+					onOpenInboxItem={() => {}}
 				/>,
 			);
 		});
@@ -339,6 +301,9 @@ describe("a work thread's header", () => {
 		const loopIn = container.querySelector<HTMLButtonElement>('[aria-label="Loop in a colleague"]');
 		expect(loopIn?.textContent).toBe("Loop in…");
 		await act(async () => loopIn!.click());
+		const heading = document.querySelector('[role="menu"] .menu-card');
+		expect(heading?.querySelector(".menu-card-name")?.textContent).toBe("Loop in");
+		expect(heading?.querySelector(".menu-card-detail")?.textContent).toBe("A nudge, then one answer here");
 		const items = [...document.querySelectorAll<HTMLButtonElement>('[role="menu"] .menu-item')];
 		expect(items.map((one) => one.querySelector(".menu-item-text")?.textContent)).toEqual(["QuillIdle · a nudge wakes it", "HuckWorking · a thread answers"]);
 		await act(async () => items[0]!.click());
@@ -350,7 +315,8 @@ describe("a work thread's header", () => {
 		handed = true;
 		answers["thread.close"] = () => null;
 		await showThread([entry(goldie), entry(quill), entry(huck)]);
-		expect(container.textContent).toContain("Huck handed this to Goldie.");
+		expect(container.querySelector(".band-kind")?.textContent).toBe("Handoff");
+		expect(container.textContent).not.toContain("handed this to");
 		expect(container.querySelector('button[title="Archive this thread"]')).toBeNull();
 		const end = container.querySelector<HTMLButtonElement>('button[title="End this thread"]');
 		expect(end?.textContent).toBe("End thread");

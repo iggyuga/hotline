@@ -8,6 +8,892 @@ versions follow [Semantic Versioning](https://semver.org/). A tag
 
 ## [Unreleased]
 
+## [0.52.1] - 2026-12-11
+
+The notes for the person using Hotline are in `docs/releases/0.52.1.md`,
+with the known limits of this release.
+
+## [0.52.0] - 2026-12-10
+
+The notes for the person using Hotline are in `docs/releases/0.52.0.md`,
+with the known limits of this release.
+
+### Added
+
+- `avatar.preview {seed}` answers the face setup would draw for a teammate
+  made with that seed, as the desk's own SVG, writing nothing; a
+  `persona.create` draft's `faceSeed` is kept on the teammate so
+  `avatar.generate` draws exactly that face, in the bubble the seed gives
+  (docs/wire.md). Seeds are 1 to 64 letters, digits, `-` and `_`; the phone
+  seat cannot preview, as it cannot `persona.create`, and `persona.update`
+  never changes a face seed.
+- Google Antigravity teammates show their plan limits like Claude Code's and
+  Codex's: Gemini's 5-hour window and week as the main meters, and the other
+  models' as meters of their own, each named by its pool ("Gemini 5h" beside
+  "Claude/GPT 5h", then "Gemini week" and "Claude/GPT week"; one pool alone
+  reads "5h" and "Week"). The desk reads them with
+  `agy usage --json`, from the same `agy` and sign-in the teammates run on;
+  a signed-out `agy`, an API-key sign-in, or teammates still on the
+  registry's packaged server show nothing.
+- Gemini Live (`gemini-4-live`) as a call model, on a Google API key: pick
+  it under Settings › Voice › Calls › Model once a Google key is connected,
+  in any of Gemini's 30 voices. It is charged at $0.12 a minute against the
+  Voice budget. Calls on a free-tier key are used by Google to improve its
+  products, and Settings says so under the model (docs/voice.md).
+- The conversation's menu has one Agent page for the agent a teammate runs
+  on and for moving it to another. The menu's Agent row opens it, and Back
+  is always the menu. Along its top is a strip of marks: Hotline Agent,
+  Claude Code, Codex, Google Antigravity, Grok Build and Muse Code in that
+  order, then "···" for every other agent the registry lists, marked less
+  tested. Where the pane is too narrow for every mark at full size, each is
+  drawn a little smaller, all alike. The
+  agent in use has a dot, and one that is not ready is dimmed. The page
+  opens on the agent in use with its effort, Fast and models. Pressing
+  another mark only looks: a ready agent lists its models, and picking one
+  moves the teammate there on that model in one press, its tick beating
+  until it starts. A teammate mid-turn finishes the turn first, and a line
+  sent meanwhile waits for the switch. When the switch lands the page stays
+  where it is, now showing the agent in use. An agent that needs something
+  says so under its name with the one key that does it. If the new agent
+  does not start, the teammate goes back to the agent, model and effort it
+  was on, the page says why ("Didn't start", "Needs sign-in") and the chat
+  gets one quiet line.
+- The permission mode and Whole machine are on the Agent page now, under
+  Permissions for the agent in use, and no longer in the teammate's
+  Settings.
+- The status pill over the message box is the moving mark alone where it
+  said "Getting started", "Thinking" or "Working on it": words there are
+  the teammate's own. The pill has a little more room inside.
+- Sign in on the Agent page runs that agent's own login, in your browser or
+  in a terminal sheet over the window, with no teammate moved; the sheet
+  offers "Open" and the address's host once it shows a whole sign-in link,
+  and an agent signed in with an API key says so. Sign in is the desk's
+  own: a phone is told to do it there. Set up opens the docs for every
+  agent, Google Antigravity included: Hotline installs no agent itself.
+  Signed in, an agent's models are a press away at once. A sign-in goes on
+  while another mark is looked at.
+
+### Changed
+
+- The first run is three quiet steps (ui/src/components/Welcome.tsx): a
+  greeting with six drawn faces round the mark (Hello.tsx); then the agents.
+  With one ready the step says "You're ready to go" and names what it found:
+  the ready rows under Ready ("Detected", or "Connected" for Hotline Agent),
+  and under Optional Hotline Agent with Add, the agents that need a sign-in
+  or setting up, and Other agents (one sheet listing the best-effort agents
+  with a link to each one's site). With none ready the step is "Get an agent
+  ready" and Hotline Agent's card leads with a key per account. Hotline Agent
+  connects in one sheet over the step: accounts, API key providers and the
+  sign-in itself. Then "Meet your first teammate", made with Create. The
+  "Why Hotline" page, the engine cards and the progress line are gone. A new
+  conversation opens on its own empty state: the teammate's face, "Say hello
+  to …" and three things to say as pills that fill the message box
+  (Starters.tsx), with no line written in the teammate's voice.
+- New teammate from the plus is the wizard's second step too
+  (ui/src/components/TeammateForm.tsx): the face it will wear, a name with the
+  dice (which rolls the face too), "Runs on" as a row of the ready agents'
+  marks with "…" opening the other agents to pick from, "Helps with" as
+  chips with the goal's words under them and Custom to write your own, and
+  Create. An agent that
+  needs a sign-in or an account shows its row with the key beneath; the
+  model, the folders, whole machine, background
+  work, the computer and the picture are behind More.
+- The conversation's menu opens on the teammate: its name, its goal (press a
+  long one to read it whole) and its reach, then Threads, the next scheduled run (Next) and the last three files
+  it sent (Recent), each shown only when it has something. Search, Files and
+  links, and Settings are pinned above Agent at the foot; on a short window
+  only the top scrolls.
+- The teammate's status is a pill above the message box, in conversations
+  and threads alike: the moving mark and the status line, on the bubbles'
+  edge, in the name pill's shape. It leaves the message box, where Stop
+  stays. The pill's row closes when the teammate is idle and never moves a
+  conversation that is scrolled up. "Needs you" on the pill folds and
+  unfolds the question card.
+- Plan usage in the menu is one row under Agent: a small ring, "Weekly
+  usage" and the week's percent. Pressing it opens a dial for each pool of
+  limits above it (the week on the outer ring, the 5-hour window inside,
+  the numbers and the reset beside it); pressing again or Escape folds it.
+  A window near or at its limit shows on the folded row in words. The
+  5-hour window is always shown, and usage is no longer on the agent's
+  model page.
+- Cursor and Grok Build are one agent, Grok Build, as Cursor's agent CLI
+  and xAI's Grok CLI merged into Grok Build 2.0. The Grok Build row runs
+  whichever this machine has, newest first: `grok` 2.x, a `cursor-agent`
+  that has switched, the legacy Cursor CLI (`cursor-agent acp`), or the
+  legacy Grok CLI. `cursor` is an alias of `grok-build`, and the ACP
+  registry's own Cursor entry is no longer listed.
+- Muse Code is a first-class agent, with a mark of its own on the Agent page
+  and in the first run. The ACP registry's own Muse Code entry
+  (`muse-code`, a download) is no longer listed beside the person's own
+  `muse`: `muse-code` is an alias of `muse-acp`, as `cursor` is of
+  `grok-build` (`registry::ALIASES`).
+- Teammates on Cursor, and a desk default of Cursor, move to Grok Build once
+  when the desk opens (`backend-id-grok-build`). Model, effort and mode come
+  along; one Grok Build does not offer falls to its default, and the
+  teammate's first Grok Build session says "Model set to default" or
+  "Effort set to default" once, and "Moved to Grok Build, in Always
+  approve." if it was in Run Everything. Cursor's session is not handed to Grok
+  Build: the first Grok Build session is a new one, and tapes are kept.
+- Run Everything is Grok Build's Always approve (same mode id): the CLI
+  starts with `--always-approve` (`--force` on the legacy Cursor CLI) and
+  `grok` sessions open in its yolo mode. A permission request that still
+  comes in that mode is a card, as for any teammate, and is logged by its
+  shape only (tool kind, options, title length), never its command line.
+- Picking any other mode while Grok Build runs with `--always-approve`
+  starts it again without the flag, and a mode the CLI reports passes the
+  same check as a stored one, so the picker and the process agree. A
+  session that fails to open starts again in the teammate's stored mode.
+- When Grok's `requirements.toml` sets `disable_bypass_permissions_mode`,
+  Always approve is refused ("Blocked by Grok Build settings") and a
+  teammate already in it starts without the flag, its stored mode is
+  cleared, and its chat says once "Always approve is blocked by Grok Build
+  settings".
+- The warning that Grok Build's own settings approve everything is said
+  once per teammate while that stays so (read as TOML across
+  `managed_config.toml`, `config.toml` and `requirements.toml`), said again
+  after it was off, and never to a teammate the person put in Always
+  approve.
+- With both legacy CLIs installed, a teammate moved from Cursor runs
+  `cursor-agent` and every other teammate keeps the legacy `grok`.
+- Settings → Updates runs `grok update` for Grok Build, and offers a legacy
+  Grok or Cursor CLI a Switch to Grok Build 2.0 by its own command, only on
+  Switch. `--version` probes are bounded (5 s, own process group).
+- Google Antigravity teammates run on your own `agy` (`agy acp`, Antigravity
+  CLI 1.5.26 or later, found on PATH or in `~/.local/bin`) instead of the
+  registry's packaged server, so they use the same program and sign-in as
+  `agy` in your terminal. With no `agy`, or an older one, they stay on the
+  packaged server as before. Their steps read as before on either: the
+  desk's tools, helpers, commands, web searches and files. The desk's tools
+  tell `agy` to load them up front, so the model sees them whole, and
+  using one raises no permission card, as on the packaged server; every
+  other request still asks. A desk tool's request is let through only when
+  it is an MCP call (never a command) whose input fits that tool, and only
+  while the desk's own endpoint answers each one: if your agy config has its
+  own server named `hotline`, the first call that went there stops this for
+  the session with "Desk tools now need approval".
+- A tool source can no longer be named `hotline` or `hotline_…`: "Name
+  reserved for Hotline".
+- A teammate on your own `agy` started with agy's gateway, proxy,
+  certificate or safety variables set says which, once, as it starts.
+- Programs are found only in absolute PATH entries, never through an empty
+  or relative one.
+- With a teammate on Antigravity, Settings → Updates shows the version of
+  your own `agy` it runs on, with nothing to press: `agy` updates itself.
+- Registry archives: a zip entry that unpacks to more than it declares is
+  refused, and an archive of more than 100,000 entries is refused.
+- A live call is a layer on the teammate's main conversation. A live voice reads
+  the chat's current chapter as it goes (its newest 20 messages, the tools
+  each turn used, file names), so a line typed during the call, a reply or a
+  delivered file reaches it, and "redo that" means what was just in the chat.
+- Work asked on a live call goes into the main conversation as your line,
+  marked as said on the call, and joins or waits behind work already running
+  there, as a typed line does. The voice says when it is busy. Stop on the
+  call stops that work. Its reply is said on the call once and kept whole in
+  the chat. Hanging up ends only the audio: the work and its helpers keep
+  running and report in the chat. Before, the work ran on a copy of the
+  teammate on the call's own thread, and the closing note could end its
+  helpers. Applies to Grok Voice, GPT Realtime, GPT-Live and Hotline Voice's
+  local front; Turn by turn is unchanged (ADR 0008, amended 2026-12-07).
+- On a live call the voice can start a helper for a separate piece of work,
+  stop one helper, the main work or all of it when you say so, and check
+  what is running. A helper keeps going after you hang up and posts its
+  result to the chat once: said on the call if you are still on it, pushed
+  to your phone if not, never both. The note after a call says what is
+  still running, and nothing about pending work when nothing is.
+- A call is one quiet line under the conversation's band: its mark, state,
+  Working, the clock and the voice on the left; whoever needs you, Cut in
+  while the teammate talks, and the call's three keys on the right; what was
+  said opens under it. The band keeps the window's top line, with the name
+  pill and the menu's key. As the window narrows, the voice, Working and the
+  clock give way in that order.
+- GPT-Live calls are set up as its own app sets them: it hands everything
+  but small talk to the teammate in plain words, never claims a result that
+  has not come back, is told what work started and ended and none of its
+  steps, and plays its speech from the call's audio track through a short
+  jitter buffer. Grok Voice and Gemini Live are unchanged.
+
+### Fixed
+
+- Switching a teammate's agent, and opening the list of agents, no longer
+  wait two to three seconds once the agent catalogue is on disk: the
+  catalogue was scanned once for every agent in it. A switch to Hotline
+  Agent now lands in a few milliseconds, and one to Claude Code or Codex in
+  about the time the agent itself takes to start. Hotline Agent checks the
+  shell's sandbox once per run, not twice per start; every command still
+  runs under it.
+- The plan name Antigravity gives as each session opens no longer makes the
+  kept reading of its limits look fresh, so it is read again when due.
+- A desk that can't be reached is no longer dialled a few times a second.
+  The window took the bridge's "unreachable" answer to its hello for a core
+  too old to talk to, closed the socket and opened another a quarter of a
+  second later, and every new socket started the desk's redial from the
+  start. The hello now waits for the desk, and the redial (a paired desk's
+  and a linked desk's alike) goes from half a second up to thirty, then every
+  five minutes once the desk has been away five, never giving up: one that
+  comes back reconnects by itself.
+- Settings › Desks keeps a desk's "…" menu open, with Unlink and Forget to
+  press, while the desk reconnects. Its rows were keyed by place, and a desk
+  that moved to the top while it needed the person and back while it
+  connected was drawn anew each time, closing the menu under the pointer.
+  Unlinking while a dial is opening drops that dial and nothing brings the
+  link back.
+- "Needs a newer Hotline" shows only when a core says so. Any hello that
+  failed, a remote desk unreachable among them, was read as a core too old
+  for the window.
+- Connection state no longer flickers. A drop shows nothing for eight
+  seconds; past that the conversation's name pill keeps its name and a slow
+  amber arc goes round it. A desk's teammates go grey, the pill says "Can't
+  reach desk", and Settings › Desks says "Can't reach", only after a
+  minute away, and then nothing more changes until it is back. Coming back
+  shows at once.
+- The name pill is the one place a connection problem shows. The line under
+  the rail's keys and the bar over the message box are gone, so an unreachable
+  or unpaired desk no longer says so three times. Pair an unpaired desk again
+  from Settings › Desks.
+- A Markdown file opened in the viewer is no longer cut. A table wider than
+  the reading column (a shortlist of seven columns, say) lost its last
+  columns at the column's edge: it could only be scrolled sideways by a
+  trackpad, with the Mac's scrollbar hidden and nothing saying more was
+  there. It now scrolls across in its own box, fading at the edge it goes on
+  past, and Tab reaches it so the arrow keys scroll it; a cell keeps a few
+  words to a line instead of folding to one. A heading with a word longer
+  than the column (a file's name, a path) wraps instead of running past the
+  edge. A CSV or TSV file's table scrolls the same way. Tables in a
+  teammate's message are unchanged.
+- A Settings control whose change the desk refuses goes back to what the
+  desk holds and says so, instead of looking changed.
+
+### Security
+
+- The desk no longer reads the Grok CLI's sign-in. Grok Build's plan is read
+  only from the CLI, by `_x.ai/billing` (1.x) or `_x.ai/account/usage`
+  (2.0); the read of `auth.json` (or `GROK_AUTH`) and the token-bearing
+  request to xAI's billing endpoint are removed.
+- A teammate's mode never crosses a change of agent: it arrives on each
+  agent in that agent's default, so Always approve needs a new press every
+  time, back on an agent it was picked on too. A switch that goes back
+  restores a mode only when the person picked it there, and says again
+  "Grok Build skips permission cards" only when the agent it went back to
+  was started in Always approve. An agent is never sent a mode id it did
+  not list.
+- `persona.update` no longer sets a teammate's mode: a patch naming
+  `modeId` is refused ("Use the mode picker"), so a mode is only ever set
+  through the picker's checks.
+- `HOTLINE_VOICE_DUMP`, which writes a GPT-Live call's audio to disk for
+  debugging, exists only in a debug build: a release never reads it.
+
+## [0.51.2] - 2026-12-07
+
+The notes for the person using Hotline are in `docs/releases/0.51.2.md`,
+with the known limits of this release.
+
+### Fixed
+
+- A Hotline Agent turn keeps its prompt cache while its subagents and
+  commands run. The line that tells the model which jobs are running went at
+  the end of every request and was gone from the next, so no request began
+  with the whole of the one before: on a ChatGPT sign-in a turn with helpers
+  running cached nothing past the round that started them (a live turn of 49
+  requests held at 38k cached while its prompt grew to 89k, 913k of its 940k
+  uncached tokens from that stretch) and every request went over the
+  WebSocket in full. The line now goes into the conversation once, where the
+  jobs running change, and stays there: the model still hears which jobs run
+  whenever that changes, and each job's result still arrives once, as a new
+  item at the end.
+
+## [0.51.1] - 2026-12-07
+
+The notes for the person using Hotline are in `docs/releases/0.51.1.md`,
+with the known limits of this release.
+
+### Changed
+
+- A ChatGPT sign-in's requests go over one WebSocket per Hotline Agent
+  session, as the Codex CLI sends them: a round that only adds to the round
+  before names that response (`previous_response_id`) and sends only the new
+  items, so a long turn stops sending its whole conversation every round.
+  A continuation the backend lost is sent again in full; a connection that
+  will not open sends that request over HTTP, and two failures in a row keep
+  the session on HTTP. A request that went out and heard no reply is never
+  sent again: the turn fails with *Reply never arrived*, which the card
+  offers to run again. The server's own refusals (a sign-in it will not
+  take, a usage or rate limit) reach the turn as over HTTP and are not
+  resent. Every request of a turn, a round tried again included, must name
+  the account the turn's first request went on, or the turn ends with
+  *Account changed*; a sign-in that names no account sends nothing. Revoking or deleting the sign-in ends its requests and
+  replies over either transport and closes its connections, and the turn
+  ends. A proxy that applies to ChatGPT, as each turn's HTTP client decides
+  it, sends the request over HTTP and closes a direct connection; a request
+  goes to `chatgpt.com` alone, checked before it is signed; what the
+  connection takes in is bounded, a reply past 64 MiB fails with *Reply too
+  large*, and a reply that makes no progress for five minutes is taken for
+  lost. A connection idle for 30 seconds or more
+  is pinged before it is used again, and one that does not answer within
+  5 seconds is replaced before the request is written, so a long turn's wait
+  on its helpers never ends in a five-minute hang. `HOTLINE_CHATGPT_TRANSPORT=http` sends
+  everything over HTTP as before (`docs/sessions.md`, A ChatGPT sign-in's
+  requests).
+- A ChatGPT turn sends the `x-codex-turn-state` routing token the backend
+  gave it back on every later request of the turn, and the next turn starts
+  without one.
+- A helper's ChatGPT requests route by its own session and cache key. Sharing
+  the parent's was measured live and spread four sessions' requests past what
+  one key keeps on one server; `HOTLINE_CHATGPT_HELPER_ROUTE=parent` (or
+  `route`) keeps the shared routes, on the parent's own sign-in only.
+- Nothing below `info` is ever logged by any library in the desk (`log`'s
+  `max_level_info`): a WebSocket handshake's trace carries the bearer.
+
+### Added
+
+- `HOTLINE_CHATGPT_CACHE_TTL=30m` (or `12h`) asks ChatGPT for a longer
+  prompt-cache lifetime (`prompt_cache_options`). Off by default: the
+  backend may refuse it for some models.
+- Each finished round of a Hotline Agent turn writes its input, cached and
+  output tokens to `logs/rounds.jsonl` in the data directory, one line per
+  round under the turn's id, with how a ChatGPT request was sent. The file
+  never holds more than 5 MB (one previous file is kept), is the owner's
+  alone on Unix, and is never backed up.
+
+### Security
+
+- serde_json 1.0.157, past RUSTSEC-2026-0649 (a `RawValue` deserialized
+  from a map skipped JSON validation).
+
+## [0.51.0] - 2026-12-05
+
+The notes for the person using Hotline are in `docs/releases/0.51.0.md`,
+with the known limits of this release.
+
+### Added
+
+- Settings › Backup, and `hotline backup` and `hotline restore` on a server:
+  one unencrypted `.hotlinebackup` file of a desk's teammates, conversations,
+  settings, skills, schedules, tool and inbound sources and files, never its
+  secrets, pairings, links or identity; a restore that checks the whole file
+  first, saves the desk as it was, keeps the desk's own secrets, devices and
+  links, and brings a file this desk did not make back with no grants,
+  schedules ended and programs left out (`docs/backup.md`).
+- A backup from another desk is restored as data, not authority: each
+  record is rebuilt from the fields its kind keeps, every teammate comes back
+  on Hotline Agent in its own default workspace under a fresh id, with no
+  secret, folder, skill grant, model or computer, and the person's lines
+  lose their attachments. The desk opens held (`backups/held.json`): nothing
+  the file brought starts a turn, a schedule, a linked-desk delivery or a
+  link preview until **Release** in Settings › Backup, or
+  `hotline restore --release` on a server. A restore cut short is finished
+  or put back at the next start, and a desk records the SHA-256 of the
+  backups it wrote (`backups/made-here.json`) to tell its own from another's.
+  A restore put back, failed or killed at any step, brings back every part
+  of the desk, the ones no backup carries (`pending.json`, the search index)
+  included. A part of the desk that cannot be read (a folder a container
+  made, say) is named first in a backup's **Left out** and before a restore,
+  and refuses the restore, whose backup of the desk as it was could not hold
+  it.
+  On a desk on another computer, Settings › Backup gives the two commands to
+  run there.
+- Teammates message teammates on a linked desk through the inbox
+  (`docs/design/agent-inbox.md`, Across a link). An item passes one door on
+  the receiving desk (`Room::receive_linked_item`), carrying exactly its
+  allow-list (`LinkedItem`), and then the local `send`: its sender is a
+  participant with nothing granted, so its first item to each receiver
+  raises the first-contact card on the receiving desk. The sending desk
+  keeps the item while the other desk sleeps and sends it when it wakes;
+  each desk's own clock expires what it holds, receipts carry what became
+  of an item (in, held, declined, dropped, combined, closed, expired,
+  stopped) as codes each desk words itself, and a five-day backstop closes
+  a copy held on a desk that never comes back. Answers and results ride back
+  without a card only to an item that crossed. Caps per linked desk: 48 items
+  held or unread, five held per receiver, three cards up at once. Both desks
+  need 0.51: a desk whose roster does not name the `inbox` feature is
+  refused with a sentence saying its Hotline is older.
+- Files with a cross-desk inbox item. The item names its files by name, size
+  and SHA-256 and carries none of their bytes; the receiving desk fetches
+  them a piece at a time inside the link's 1 MiB frames only once its person
+  lets the item in, at most ten files and 25 MB an item, under names made
+  plain there, and checks each against its hash. Stop, Revoke, deleting the
+  receiver, the pair's brake and the link's switch all reach an item that is
+  fetching. The first-contact card and the held row say how many files an
+  item carries and what they come to; the inbox says Fetching files and
+  Sending files.
+- "Allow cross-desk communications", one switch per link in Settings ›
+  Desks, each desk's own side (`desks.take_messages`). Off sends that desk
+  nothing and takes nothing from it, in both directions: every delivery out
+  passes `Room::deliver_over`, which refuses while either side is off, the
+  roster published there names nobody, and every delivery in is refused at
+  the door with `COMMS_OFF` before anything is looked at. What is held and
+  every Always stay until it is on again. Turning a side on asks the other
+  desk (`federation.ask_comms`, empty params only), which raises one card,
+  "<desk> wants cross-desk communications", with Allow and Deny on that
+  desk; a Deny answers further asks `declined` for a day with no card, and
+  turns the asking side back off. A window that holds an owner seat on the
+  other desk (a server paired as owner) shows one switch that sets both
+  sides, neither asking the other. Only the desk and an owner seat may set a
+  side or answer an ask; a companion phone and a linked desk are refused
+  (`docs/security.md`, Allow cross-desk communications).
+- Settings › Desks renames a linked desk; a linked desk goes by a short name
+  or the one the person gives it, and no two go by one name. A desk this one
+  does not dial reads "Linked · asleep" while it is away.
+- An ask between teammates is answered from the Needs you line by the
+  message box of any conversation, on any desk the window shows ("Fig on
+  grizzly is asking Mabel: <title> and 2 more"). One card stands for a
+  direction and is written again whenever an ask joins or leaves it, in the
+  asker's words with each title, and its keys are held a moment when the
+  card under them changes. The conversation the card is on keeps one quiet
+  line.
+- Permissions › Collaboration in a teammate's Settings lists each Always
+  with the agents it covers and whether it is in force where the teammate
+  stands now, names a sender on a linked desk by its desk, and revokes one
+  (`collaboration.revoke`).
+- On a Hotline Voice call from the window, the desk ends the person's turns
+  (`endpoint` on `voice.call_start`, `voice.listen`, `voice.partial`):
+  Silero VAD v6.3, bundled, on the desk's audio or the client's own words and
+  meter, silence counted from the last voiced moment, a commit at 550 ms when
+  the words are plainly finished in English and 1200 ms otherwise, 20 s at
+  most. The desk's own local hearing model hears an audio turn a pause at a
+  time, so a commit after a pause takes its words without hearing the turn
+  again. An older desk ignores the field and the window ends turns as before
+  (`docs/voice-calls.md`, Where a turn ends).
+- One `[voice] marks` line per Turn by turn turn times every stage from the
+  person's last voiced frame, and `make voice-bench` plays recorded clips
+  into a call on a throwaway release desk and prints each mark's p50 and p90.
+- An experimental local front for Hotline Voice calls to a teammate:
+  `"localFront": {"model": …}` in `settings.voice`, off unless set and with
+  no switch in Settings, puts a small Ollama model on this machine in front
+  of the teammate to answer, look things up read-only and hand work over in
+  the person's own words, with pre-rendered acknowledgements and
+  speculation from the provisional mark (`docs/voice.md`, A local front on
+  Turn by turn).
+
+### Changed
+
+- Settings is one design system on every page and sub-page
+  (`ui/src/components/settings/Page.tsx`, `Group.tsx`, `Rows.tsx`): a head
+  with "← Parent", the title and a line of live state; groups as labels on a
+  rule that say where they are kept (this desk's room settings or this
+  window); rows with one control at rest, adding and editing on a sub-page,
+  a taking-away asked in place; facts as a name and a value. The rail groups
+  its pages (Teammates, Access, App) with a glyph each and lists Backup and
+  About, and its desk picker is one line that opens a menu of every desk with
+  its state and version. Every string on the Settings pages is three to five
+  words, with a Docs key where an explanation moved to the docs.
+- A teammate's Settings opens on who it is (face, name, colours, goal, voice,
+  team lead, permissions), and Folders, Computer, Secrets, Tools, Schedules
+  and Inbox are each a page of their own in the conversation's menu with
+  "← Title"; opening Settings reads nothing beyond the roster record and the
+  room's jobs.
+- The conversation's menu and its pages stand on one grid with one set of
+  rows, labels, fields, sliders and facts: rows quieter than the
+  conversation (13px titles, 12px second lines), no zero counts or full
+  stops, folds with a chevron, a keyboard focus ring inside a row's corners,
+  schedules and open loops as rows with Cancel and a Quiet switch, and an
+  account's model list without a mark every row shares.
+- An Always stands for each agent the receiver was on when the person said
+  yes (its footing: the agent, and Whole machine on or off for Hotline
+  Agent), one record for questions and work alike
+  (`collaboration_informed` with `footings`). Moving the receiver to another
+  agent suspends it and moving back puts it in force again; growing its
+  access on the same footing keeps it, and the person making that change is
+  told in one line who hands the teammate work unasked. Only Revoke,
+  deleting either teammate or unlinking the sender's desk takes an Always
+  away. A 0.50 grant is settled once as the room opens. `allowedSenders` is
+  no longer stored, is served as `[]` for the phone before 0.51, and a patch
+  naming it is refused.
+- An item held for the collaboration card waits for it up to three days
+  (was ten minutes, `HUMAN_DEADLINE`), at most five per direction, and a card taken down for any other reason is
+  raised again; a request that is no inbox item waits ten minutes. A held
+  item's card id carries the receiver's footing, so an answer to the card's
+  old words after it is raised again in new ones records nothing.
+- The call mode that was Turn by turn is named Hotline Voice in the app and
+  its docs, and the live models in the call picker are grouped as Realtime.
+- A teammate's reply said on a call leaves out lines that are not speech by
+  a fixed rule (a key and value as a program writes them, markup and a
+  model's control tokens, a link or code alone), never rewording, and says
+  the result is in the chat when nothing is left.
+- Every round of a Hotline Agent turn sends its conversation's prompt-cache
+  key, one per session for its life: on a ChatGPT sign-in as `session-id`
+  and `prompt_cache_key`, on OpenAI's API as `prompt_cache_key`, and nothing
+  where a provider routes without one. Before, Rig sent a fresh id per
+  request, so each round paid for the whole conversation again.
+- ChatGPT sign-in requests are shaped as the Codex CLI's
+  (`providers::chatgpt::codex_shape`): the preamble goes first in `input` as
+  a developer message instead of a top-level `instructions` field, and every
+  item without an id gets Codex's prefix for its type and a v5 UUID of its
+  place and content, so ids never change between requests. Measured live on
+  5 Dec: about 18% of input tokens cached before, 95% after, over 1.96M
+  tokens. `HOTLINE_CHATGPT_CODEX_SHAPE=0` (or `off`, `false`, `no`) sends
+  Rig's body untouched.
+- A Codex its own installer put in place is updated with `codex update`;
+  npm, Homebrew and winget installs stay theirs, and a CLI that is behind
+  with no way to update it from Hotline offers no Update and says to update
+  it outside Hotline. Update is offered only to an agent that is behind.
+- The line that says a paired desk cannot be reached stands on the message
+  box's top edge, as the cards do, and over the pane only where there is no
+  message box or a card holds that edge.
+- Under a turn the inbox woke, what it picked up stands on a row of its own
+  with the turn's line under it, so the title is cut only at the column's
+  width. A closed item the teammate sent names whom it went to, and
+  Hotline's notice is listed by what it is ("Hotline · No answer").
+- Settings no longer says "on this Mac", "Keys and sign-ins stay on this
+  computer" or "Kept on this machine" for a desk on a server; times have no
+  leading zero, dates read "Dec 4" and hosts are not URLs.
+- About says "A local-first room for your team of assistants."
+
+### Fixed
+
+- A Hotline Agent turn records the summed usage of every round that
+  finished, even when a round was cut by a line sent mid-turn, a stop or a
+  retried stream. Before, one cut round left the whole turn with no token
+  counts. A turn that fails outright still records none.
+- A session remembered just before a chapter closed could be written after
+  the close cleared it, so the next chapter reopened the closed one.
+- A conversation on a paired desk stopped updating after the desk
+  reconnected. The window asks for each subscription once, the bridge keeps
+  one whose duplicate was refused and one asked for while the desk was away,
+  and a watch the desk refuses says the conversation is not updating and is
+  asked for again when the connection opens.
+- A turn's steps page said a time while the turn ran ("1ms" over a step
+  four seconds in); it says none until the turn ends.
+- A stop said on a call with nothing running is answered "There's nothing
+  running on this call to stop." instead of a stop that never happened.
+- A shared site with no icon under a teammate's Cookies lost the icon
+  column, so its name stood off the text edge of the list.
+
+### Removed
+
+- Settings › Import, its `room.import` wire command and the `hotline-import`
+  binary, which copied the previous edition's data directory.
+
+### Security
+
+- A file name, teammate name, desk name or title from a linked desk keeps
+  no direction override, Hangul filler, blank braille cell or other
+  character a reader never sees, so a name can neither read as another kind
+  of file nor be blank to the eye. The window's title cleaner lists the
+  characters it drops as code point ranges, as the desk's does.
+- An unlink forgets the linked desk's Always grants after its ended epochs
+  are invalidated and before its record goes, with the door held, so a link
+  made again never meets an old grant; a send made while an unlink waits is
+  closed by it. Turning a link's switch off or unlinking waits for an item
+  at the door, so none checked before lands after.
+- An Always taken away while a send's files are staged stops that item: the
+  grant is read again as it is delivered.
+- Restoring a backup refuses, before anything is moved in, a file with a
+  link, device or non-plain entry, a name outside the carried parts of a
+  room or one a system cannot hold, the same name twice in any case, a size
+  or hash that differs from its manifest, an archive that unpacks to more
+  than 200 times its size, or any byte after its end. Backups follow no link
+  at any step, and an inbox item's id and files are only plain names
+  wherever they are held, read or served.
+
+## [0.50.3] - 2026-12-03
+
+The notes for the person using Hotline are in `docs/releases/0.50.3.md`,
+with the known limits of this release.
+
+### Fixed
+
+- Reading a Chromium browser's cookies on macOS returned nothing for every
+  site once the browser was on Chromium 158 (Brave from 1.100, Chrome 158).
+  Chromium now gives a non-default `--user-data-dir` its own cookie key
+  (`KeychainKeyProviderUserDataDirProtection`), so every row of the staged
+  copy failed to decrypt and was deleted as the store loaded. The throwaway
+  copy is launched with that feature off, on the one `--disable-features`
+  switch.
+- A large answer from the throwaway browser could stall the read on macOS
+  until it timed out: the answers channel is a FIFO, and a wait got no new
+  wake-up as it refilled. The reader reads the descriptor directly when a
+  wait goes quiet, yielding before each read so the deadline still holds
+  against a browser that never stops writing.
+- A staged copy of a cookie store could outlive the desk that made it, when
+  the desk exited in the middle of a read. Each copy holds a lock its desk
+  keeps until the read ends; a sweep at start and before each read removes
+  copies whose lock is free.
+- A browser that was quit handed over no session cookies. The staged copy's
+  preferences say the last session did not end, so they are kept; the
+  person's own file is never written.
+
+### Changed
+
+- The throwaway browser resolves no names (`--host-resolver-rules=MAP *
+  ~NOTFOUND`), so it opens no connection while it holds the jar.
+- The cookie site list offers a site only when one of its cookies is a
+  session cookie or has not expired.
+- "<Browser> has no current sign-in for <site>." replaces "This browser no
+  longer has live cookies for the site.", and a browser whose copy came
+  back empty says "Hotline couldn't read <Browser>'s cookies".
+
+### Security
+
+- DOMPurify 3.5.1, past GHSA-qm7q-q8h9-jg8q.
+
+## [0.50.2] - 2026-12-02
+
+The notes for the person using Hotline are in `docs/releases/0.50.2.md`,
+with the known limits of this release.
+
+### Fixed
+
+- The desk could stop altogether when a voice call started: every teammate
+  silent, nothing written, until it was restarted. Starting a call held the
+  list of calls while it wrote the call's link into the teammate's
+  conversation, which reads the room's voice slot; twenty-two places in the
+  room held that slot while asking the calls a question (the sweep of quiet
+  calls, the lead's call, a post during a call, the inbox's on-call check).
+  The two orders could meet and wait on each other for good. A start now
+  writes to the room with the list released, under a lock of its own that
+  only a start takes, and nothing holds the voice slot while it asks the
+  calls anything (`Room::calls`).
+- The same kind of stop when the person spoke on a call while a request
+  between two teammates was being ended, as stopping a teammate or changing
+  what it may do does: a person's line was counted as "heard from the
+  person" with the list of calls held, and the ending held the exchanges'
+  lock while writing a card the calls read. The line is counted after the
+  list is released.
+- A call that replaces an unspoken one on the same thread keeps the agent
+  the first call started.
+
+### Changed
+
+- The name's pill has a pixel more room round its face and name (30 tall,
+  from 28), and the menu's key is the same height, re-centred on the top
+  line.
+- While it counts running threads, the menu's key has a faint line round
+  it, so the count and the lines read as one shape; at rest and with the
+  menu open it has none.
+- A turn the inbox woke reads one way whether or not it opened a chapter:
+  the inbox mark, "Picked up a question from Elvis", the item's title, then
+  the turn's time and the way into its steps, on one line. Mid-chapter it
+  read only "Read a message". The title opens the item and the time opens
+  the steps. "Read a message" stays for a turn the person started in which
+  the teammate also sorted its inbox, and for an item the window does not
+  know. The window works the waking items out from when each was first
+  offered to the teammate, as the chapter's line already did; the desk does
+  not record them on the turn.
+
+## [0.50.1] - 2026-12-02
+
+The notes for the person using Hotline are in `docs/releases/0.50.1.md`,
+with the known limits of this release.
+
+### Fixed
+
+- Updating an agent's adapter read "Updating Claude Code changed nothing: it
+  is still 0.113.0." The check for an update that exits cleanly and leaves
+  the version where it was, added in 0.50.0 for a CLI under winget, was
+  applied to the adapter too, whose installed version is the one its last
+  start ran and cannot move until a teammate starts again. Only a CLI gets
+  that check now.
+- The Speed row (Standard, Fast, Ultrafast) and a model's context sizes
+  showed none of their choices as the one in use: the row marks it with
+  `aria-checked` and the pressed segment's style matched only
+  `aria-selected`.
+- Linux, Windows: a page of the conversation's menu under the window's
+  controls had about 120px for its back key, title and keys at the pane's
+  narrowest, and they ran under the menu's key and the controls ("Files and
+  links" under the key; a reply's steps with Latest under the key and the
+  turn arrows over Minimize). The page's row stands on the line below; the
+  top line is the key's and the controls', as on the menu's first page.
+- The back arrow stands in one place on every page of the right pane. A
+  reply's steps and the inbox pages began their row on the text edge, a
+  column further in than All threads, Search, Files and links, Settings and
+  Model.
+- In a window that holds more than one desk, a teammate of a desk not on
+  screen showed its initial in the rail until that desk was opened: its
+  picture was asked of the desk on screen, which refused it. It is read
+  from its own desk.
+- Linux, Windows: a thread's band narrower than 560px kept its crumb's
+  arrow and face and no title. Its verbs leave the band there, as they do
+  when the menu is open, where they are found.
+- A call card narrower than 430px drew its voice bars behind its keys. They
+  stand in the room the keys and the face leave, and are dropped where that
+  is under about 48px.
+- A table file with one very wide row passed the 2 MB and 5,000-row limits
+  and was padded to that width on every row, so a 20 KB file could ask for
+  50 million cells. Past 100,000 cells it reads as text a page at a time.
+
+### Changed
+
+- hotline.dev shows the 0.50 window and the 0.14 phone app in every
+  picture; the capture script (`site/showcase/capture.mjs`) was brought up
+  to the window as it is now.
+
+## [0.50.0] - 2026-12-01
+
+The notes for the person using Hotline are in `docs/releases/0.50.0.md`,
+with the known limits of this release.
+
+### Added
+
+- Interrupt by speaking, in Settings › Voice › Calls, on by default: on a
+  Turn by turn call this Mac hears, talking over the teammate pauses its
+  reply at once, and words it did not say interrupt it, as a tap would, and
+  become your next turn; a cough or a "mm-hmm" lets it carry on from where it
+  paused. Best with headphones. It turns itself off for the call if the
+  reply's own words come back through the microphone.
+- Acknowledge while the teammate thinks, in Settings › Voice, is on by
+  default. Switching it off is kept as off; a desk with no call assistant,
+  or a turn it skips, keeps the teammate's own opening line.
+- A teammate makes its own face. Ask it for a face, or for a change to the
+  one it has ("give yourself glasses"), and it draws one on this computer
+  from one of three DiceBear creature styles, Pixelbot, Moods and Sprouts,
+  with no image provider and no network, from its name, its goal and its
+  bubble colour. Asked for a change it keeps its style and changes only
+  that; it switches style when you tell it to. It is shown the picture it
+  made, where its model reads pictures, and can adjust it. Two new tools,
+  `face_options` and `make_face`, do this; a face is kept with the recipe
+  it was drawn from. Only styles whose artwork is CC0 are used, so none
+  needs credit. A teammate that can also make images asks you first
+  whether you want a drawn face or a picture made by an image model,
+  unless you already said; one that cannot just draws.
+- Setup's Picture switch is always offered, and a new teammate starts with a
+  drawn face rather than its initial: the desk draws one at once in its
+  bubble colour on a dark ground of the same hue, the same face every time
+  for the same teammate, and no model turn is spent on it.
+- A teammate's face blinks while it works. In the team list, the pins and
+  the face at the top of its conversation, a face drawn in Pixelbot, Moods
+  or Sprouts shuts its eyes for a moment every few seconds while the
+  teammate is working, each at its own rhythm, and holds still when it is
+  idle, waiting on you or waiting on its helpers. A face that blinks no
+  longer has a beating dot beside it, so one thing moves on the face; the
+  mark by the message box moves as before.
+  Nothing moves with Reduce motion on. Faces made before this blink after the
+  desk next opens; pictures from a file stay still.
+- The team list can be put in any order: drag a teammate's row to a new
+  place, or use Move up / Move down in its menu. The order is kept by the
+  desk, so it survives a restart and every window of that desk shows it. A
+  new teammate joins at the end, and a teammate waiting on you keeps its
+  place and shows its mark. A desk nobody has arranged lists its team as
+  before. The phone keeps its own order.
+- **Inbox routing.** Teammates message each other through an inbox instead of interrupting one another. Idle teammates wake shortly after a message arrives; busy ones get a one-line notice and keep working.
+- **Inbox view.** Open a teammate's messages from Inbox in their menu: Open, Closed, and Sent, with status (Sent, Seen, Picked up, Later, Answered, Done, Expired) and full history. Picked-up messages link to their work thread. Nothing counts a teammate's unread messages: what it hasn't read is its work, and shows up as threads and cards, not mail.
+- **Quieter chat.** Quiet inbox handling puts nothing in the chat; when the teammate writes to you, what it read and sent is on the line under its reply ("Sent a message"), and its path lists each message under Teammates. Asking a teammate to reach a colleague drops the separate "Asked Timo" row; the message row shows status and the reply lands below it. Cards and schedules created from a colleague's message (approvals, sign-in or credential requests, schedules) carry a clickable "From Goldie's message · title" line; replies and files don't.
+- **Finished reports.** Chat stays quiet while teammates work on something you asked for. When the exchange completes, your teammate tells you what came of it.
+- **Inbox work stays quiet.** A teammate handling its inbox doesn't show as working or blink in the team list. It shows as working again once you write to it.
+- **Work for a colleague goes back to that colleague.** What a teammate does for a colleague's message, its result, files and follow-ups, goes back to the colleague, not into your chat.
+- **Failed wakes are told.** When a teammate can't be woken for a message (out of quota, not signed in, stopped, or the agent won't start), the message stays unread and the sender gets a notice from Hotline. If the message was sent for you, your chat gets one line, with the time the quota resets when it's known.
+- **Hand-offs open in one press.** Pressing a thread a teammate handed over, from Threads, the message box or the chat, opens the thread itself: the brief at the top from whoever handed it over, then the work as it happens. Who handed it over is said once, at the top.
+- **Access approvals.** Messaging a colleague with whole-Mac access or on another agent like Codex ("Huck runs on Codex, which sets its own access.") holds the send behind Allow, Always or Deny; same-access teammates do not prompt. The send waits for your answer, so a teammate reports a message as sent only after you allow it. Proposed outside sources (such as webhooks) must be approved at the desk and show read-only on phone.
+- **Activity pauses.** Two teammates pause after 12 exchanges without you, and one teammate pauses after 20 colleague-driven turns in an hour, asking Keep going or Stop. Change the hourly limit in Settings › General ("Pause a teammate that works 20 times an hour without you").
+- **Scheduled job replies.** Jobs receive colleague replies while running. One-time jobs and a loop's last run wait up to three days ("Waiting on Huck", with Stop or End job to cancel); late replies go quietly to main chat.
+- **Expiry and retention.** Unopened or deferred messages expire after three days and notify the sender. Closed messages are removed after 30 days; change this in Settings › General ("Keep closed messages for").
+- **Upgrading from 0.49.** Earlier teammate conversations stay read-only under Earlier in Threads ("Conversation with Goldie"). Open 0.49 questions close and notify the sender; running handoffs finish as before.
+- **The conversation's menu.** One pane at the right of a conversation, opened by the key in the window's top-right corner, which counts the threads running and shows an amber mark when one needs you. It lists the threads going now as a tree, then All threads, the teammate's Computer or Browser, Search, Files and links and Settings, with the plan's use and the Model row pinned at its foot. Each opens as a page inside the menu with Back. On a narrow window the menu lies over the conversation.
+- **One top line.** The teammate's name sits in a pill at the top of the conversation, on the same line as the window's own buttons; pressing it opens the teammate's Settings. Inside a thread the pill reads "← Goldie › thread title", and the arrow or the name goes back; in a tight top line the name gives way first and the thread's title shortens, never printing over where it stands. The menu key stays in its corner and turns into a close key while the menu is open. Messages fade out under the top line instead of touching it.
+- **Search and Files and links.** Search finds lines in this teammate's conversation and jumps to them. Files and links lists what was sent either way, newest first.
+- **Browser.** A teammate with a browser and no computer has a Browser row, which says "Needs you" when the browser is waiting for you, such as to sign in. The browser's preview no longer covers the window's top line.
+- **One key height.** Buttons, icon keys, the segmented control, a card's answers and the keys under a message are all the same height now.
+- **On Linux and Windows** the window has one top line, as on the Mac: the conversation runs to the window's top edge with the name pill on the same line as the minimise, maximise and close keys, and the app's mark in the middle is gone. The menu key stands beside those keys, keeps its lines and shows it is open by its fill, so it is not a second X beside the window's close; another pane's close says Close in words there. On Linux, tooltips are the window's own small ones, beside what they name.
+- **Plan at a glance.** The menu's foot shows small meters side by side, always there: "This week", the model's own limit when the plan has one (Claude's Fable), and the 5-hour limit once it is past half, amber near a limit, with one line saying when the week resets. The card that opened over the menu is gone.
+- **Model page.** The agent and the effort stay put while the models scroll; an agent's models are all on the page up to thirty; Change agent is pinned at the foot with the marks of the agents that are ready.
+- **What runs a teammate, on hover.** Pointing at a teammate in the team list or at the name pill shows its agent's mark on its face and the model and effort beside its name ("Huck · Opus 5.5 · High"). At rest neither shows.
+- **One team list.** A window that holds more than one computer lists every computer's teammates in one list, as the phone does. The selector over the list is gone, and a teammate says its computer only when it is not this one. Adding a computer is in Settings.
+- **Pinned teammates** stand in their own light at the top of the team list, laid out as on the phone.
+- **Updates in the team list.** "2 updates available" shows at the foot of the team list, above its buttons, and opens a list with Update on each row: Hotline itself and any agent your teammates use that has a newer version (Claude Code, Codex, Antigravity and others), with who uses it. Hotline downloads first and restarts when you press Restart, waiting until no teammate is working; an agent's update also waits for its teammates to be idle, and they pick it up at their next start. Agents are now checked in the background every six hours. The update card in the window's corner is gone. Settings › Updates says who uses each agent.
+- **Quieter conversations.** A teammate that mostly works for colleagues no longer shows stacks of empty times or empty chapters. A chapter a colleague started says so ("Picked up a request from Goldie · title"), and a turn that couldn't answer says why in one line ("Couldn't answer · Usage limit reached · 8 times, 6:34–7:48 PM") instead of hiding it behind an arrow.
+- **Faster call pickup.** Turn-by-turn calls load the hearing model and wake the teammate's session as soon as you call. "Acknowledge while the teammate thinks" in Settings › Voice says a short spoken acknowledgment and progress line while the teammate works without interruption.
+- **The teammate knows what you heard.** After you cut in, the teammate is told how much of its reply you heard before it answers.
+- **Built-in voice.** Speak locally with Gradium's Phonon 31M (English) under Settings › Voice › Speech. It downloads once (about 66 MB), needs no account or network, and starts speaking in a fraction of a second. Not on ARM Linux yet.
+- **Voice settings.** Call settings and local hearing and speaking models (Voice models) move to Settings › Voice. Providers holds accounts, defaults, and budgets.
+- **Stand-in service keys.** Programs on a teammate's computer and in a workspace-limited desk shell receive a stand-in value; the real key is added on the way to the service (GitHub, OpenAI, and Anthropic built in).
+- **Separate sign-in browser.** Logins, sign-in codes, passkeys, and sessions stay in a separate sign-in browser on the teammate's computer and are typed there.
+- **Only the newer check counts.** A computer has to prove itself to the desk with the check that came in computer 0.13. One that answers with the older, weaker check, drops back from the newer one, or isn't the computer the desk made gets no secrets. A computer from before 0.13 gets what it got in 0.49.
+- **Kept across restarts.** Restarting Hotline while a teammate's computer runs keeps its secrets setup: the desk keeps the computer's key in the system's secret store and deletes it when the computer is removed. When the desk can't check a computer, keys waiting for it say "restart the computer".
+- **Open loops.** Unfinished items carry across chapters in the teammate's pane with Ask and Dismiss, close when their scheduled job ends, and go quiet after two weeks.
+- **Teammate light.** In the dark theme, a conversation stands in a faint light of its teammate's colour.
+- **Document viewer.** CSV files render as tables, Office files and HTML open outside Hotline, and unsupported files offer a download instead of raw text.
+- **Model speed.** Models with a fast tier or multiple speeds show a speed choice beside effort.
+- **Clearer instructions for teammates.** Teammates are told which card fits each ask (signing in, a login, a yes or no, or something only you can do), never to ask for a password or code in chat or by voice, when a message needs your approval, when to stop and wait, and what to do at a usage limit.
+- **Briefings sent once.** A Claude or Codex teammate reopened after a restart is no longer given its standing instructions twice. After its conversation is compacted, it gets them again.
+- **Models stay current.** The desk now reads the public model catalogue at models.dev while it runs, at start when its copy is half a day old and when you press Refresh on a provider, so a model a provider adds between releases has its effort levels and name. At start it also lists each connection's own models again. Nothing waits on either, and a failure leaves what was there. Prices and a provider's name and key link always come from the build or go up, never down.
+- **Grok Build and Muse Code plans.** A Grok Build teammate's plan is read by asking the Grok CLI itself, so Hotline no longer touches its token. A Muse Code teammate shows its 5-hour and weekly use, read from Muse's own usage command.
+- **Muse Code runs as itself.** A Muse teammate now starts your own installed `muse` in its ACP mode in place of a third party's adapter, with Meta's mark and an Effort choice (changing it starts the teammate's session again). This needs Muse 1.4.16 or newer.
+- **Antigravity teammates.** A teammate on Google Antigravity shows what its steps did: a command's output, a failed command as failed, a web search with what it searched for, and the desk's own tools with what they answered. Helpers it starts appear as their own threads, named for what they look up. Running out of quota reads as the plan's limit with its reset time. Approval cards name the command, file or site, and offer Allow and Deny; "Allow Always" is not offered for Antigravity yet.
+
+### Fixed
+
+- On a Mac, the microphone meter no longer moves with the teammate's reply:
+  it reads only the echo-cancelled voice, not the channels that carry what
+  the Mac plays.
+- A Mac with no microphone connected no longer quits when a call or
+  dictation starts: it says "No microphone found", and a microphone that goes
+  away mid-call ends it saying so.
+- The words beside a teammate's mark in the message box are never blank
+  while it works. Its own words still come first; when it has said none,
+  the bar says "Getting started" until its model answers, "Working on it"
+  while a step runs, and "Thinking" between steps. After a reply, while
+  helpers it started are still at work, the bar keeps what it last said it
+  is waiting on, even through messages you send meanwhile, or says "1 helper
+  working" or "3 helpers working", and clears when the last one finishes.
+  The same words are the teammate's line in the rail and on the phone, in
+  place of the name of the tool it was running.
+- Dragging a pinned teammate's face along the pins moves it. The window
+  keeps drag and drop for files dropped on it, so the page never heard where
+  a face was dropped; a face and a row are now moved by pressing and moving
+  the pointer, with a line where it will land, and Escape puts it back.
+- On the Mac the window's close, minimise and zoom buttons no longer flicker or jump while the window is resized, shown, or leaves full screen: macOS places them now.
+- A scheduled job's question reaches you: the teammate shows "Needs you", the menu lists the job as needing you even after it ended, and the card can be answered from the desk.
+- A Codex teammate has its Fast switch again with the newer Codex adapter.
+- On Windows, checking agents for updates and pairing with a server over ssh no longer flash a console window.
+- On Windows, an agent installed with winget (Claude Code) is checked against winget's own newest version and updated with `winget upgrade`. Before, Update ran the agent's own updater, which refuses under winget, and the desk called that a success.
+- An update that runs without error but leaves the agent at the version it had now says so ("changed nothing: it is still 2.1.318") and no longer reads as updated.
+- On Windows, an agent update whose file is in use for a moment is tried again a few seconds later, and one that stays in use says what to do instead of "Access is denied". A Claude Code installed with winget is found even when its link is not on PATH.
+- An arrow key's own hidden character can no longer be typed into the message box.
+- In a narrow pane, a turn's earlier and later keys no longer run under the menu key.
+- OpenRouter's Refresh works again for a list that holds "always latest" model names.
+- Speech provider errors on calls (out of credit, bad key, rate limit) report once and keep the answer on screen instead of saying "Sorry, say that again".
+- Spoken call approvals read a short plain summary instead of full commands, paths, and IDs.
+- Call prompts no longer leak the desk's turn count into teammate replies.
+- Call panes show "Call" once.
+- Calls resume listening as soon as a teammate stops speaking, and words said while an earlier turn is closing are answered instead of dropped.
+- Replies no longer render multiple times at the bottom of a conversation.
+- Failed turns in call, job, and helper panes show a plain sentence instead of raw error data.
+- Follow-up quotes no longer reappear after switching teammates.
+- Local speech models are pinned to fixed versions so upstream changes do not break installation.
+- A teammate's message with a field it doesn't take is refused and names the right ones, so a hand-off is never sent as a question by mistake.
+- A resumed Codex teammate no longer shows as working, or holds back its inbox, for five minutes after a restart.
+- A Claude Code teammate left idle no longer has its conversation tidy-up interrupted, and no longer wakes about once an hour for nothing. The tidy-up shows as one "Compact conversation" step in the chat, and a message you send meanwhile is answered once it finishes.
+- Words said over a reply interrupt it however many replies came before.
+- Calls never say a placeholder such as "(Empty reply)", "Nothing." or "N/A".
+- On a Mac, a headset that was playing stereo when a call began no longer leaves the call hearing silence while the meter moves, and the teammate's reply no longer moves the microphone meter.
+- A Mac with no microphone says "No microphone found" when a call starts instead of failing, and a microphone unplugged mid-call ends the call saying so.
+- A teammate on a local Ollama model whose first request Ollama cut to fit a small context length is stopped with "Ollama context too small" and what to change, instead of answering without its instructions. Hotline's built-in agent needs a context length of 32k or more in Ollama; checked on Ollama 0.40.11.
+- Helpers a Claude Code or Codex teammate starts from a call, a work thread or a job are counted in the threads control beside the message box.
+- A teammate limited to its workspace starts again after the computer restarts. An earlier 0.50 beta refused it on a Mac with "is no longer the folder chosen for this teammate"; folders are now recognised by their disk's permanent ID, and existing teammates carry over at their next start.
+- A teammate that cannot start says why in its conversation ("Goldie did not start: …"), so the reason shows on the phone too.
+- A change to a teammate that restarts it, such as turning its computer on, is confirmed as soon as it is saved. The phone no longer says "The desktop did not confirm the change" while the teammate comes back.
+- A message sent from the phone no longer ends as "Not confirmed" while the desktop is still working on it. The phone's own retry now waits for the first try and gets its answer.
+- A message the desktop has taken from the phone is said even if the phone's connection closes mid-way, as when the app goes to the background. Before, it could be lost and leave the teammate stopped.
+- A long conversation no longer slows every message. A history too big for the desktop's cache was read through again, several times, for each line; it is now read once.
+- A teammate on Claude Code no longer wakes about once an hour with nothing to do. The agent tidying its own idle conversation was taken for a turn and interrupted; it now finishes quietly and shows as one "Compact conversation" step.
+- A message to a teammate with a long history and many colleagues no longer waits several seconds before the desktop takes it, which showed on the phone as "Waiting for desktop" on every send. The desktop was reading both whole conversations of every pair of teammates before writing your line down.
+- A desktop linked to another no longer reads a working teammate's whole conversation every two seconds to tell the other desktop what it is doing.
+- A phone connecting to a desktop whose teammate is at work no longer waits seconds for the conversation and the team list, or misses the connection outright. Opening a long conversation, listing the team, listing threads, the once-a-minute sweep of open cards and the cookie watch each read whole conversations again every time, behind the one lock every new line waits on; they now read only what they need.
+- Pictures in a long conversation, and scrolling back through one, no longer read the whole conversation again for every piece of a picture or every page.
+- A teammate that reopens its previous chapter no longer stops itself. The turn that asked ends as usual, and the reopened chapter answers.
+- A message sent while a reply is still being written after "new chapter" no longer cuts that reply off or drops what was queued behind it. It is answered in the new chapter once the reply finishes.
+- A change made from the phone finishes even if the phone locks or the app goes to the background mid-way: turning a computer off, Tools, a secret, a passkey approval, Remote settings. Before, it could be left half-done.
+
+### Security
+
+- Sharing a site's cookies from Chrome, Brave, Edge or another Chromium
+  browser no longer opens a debugging port. Hotline reads the browser's
+  cookies over a private pipe to the copy it starts, so no other program
+  on the computer can connect to that copy while it runs. The copy of the
+  profile is kept in a folder only you can open.
+- On Windows, cookies can't be shared from Chrome, Brave or Edge for now:
+  they are listed as unavailable, with the reason, and only Firefox is
+  offered. Signing in on the teammate's browser still works.
+- Skills are written through checked folder handles, so a link planted in a workspace cannot redirect the write.
+- A phone or other paired device can no longer answer desk-only cards, and a typed answer is marked as typed.
+- Passkey requests have a deadline and are bound to the requesting site, both kept by the desk.
+- A teammate's workspace folder is tied to the folder it was granted, so swapping the folder for a link elsewhere no longer widens its reach.
+- On Linux with kernel 6.12 or newer, a workspace-limited teammate's shell can no longer connect to the desktop session's abstract sockets. Older kernels cannot enforce this, and the shell's own description says so.
+- A computer gets a new access token every time it is created.
+- The computer's gate forwards only its own tool path, a desk token is no longer passed on a command line, and desk requests no longer follow redirects.
+- Agents from the ACP registry: a package is run only at an exact pinned version of a well-formed name, the registry cannot change the package behind Claude Code or Codex or move it below Hotline's own version or hand it options, downloads must be https and are size-capped, and the registry's answer is size-capped. Not yet done, and planned next: npm and Python agents are still started with npx and uvx, which run install scripts and start in the teammate's folder, where a project's own npm settings can supply the package; agents that publish no checksum are trusted as served.
+- The library behind the encrypted link to phones and linked desks is updated for a newly published fault in its handshake (RUSTSEC-2026-0626).
+- Turning a teammate's computer off stops the computer before the change is confirmed, and so does taking a folder or a secret away from one that stays on. It starts again without what was taken. Before, the computer kept running with what it had. Taking a secret away now ends a reply in progress.
+
 ## [0.49.2] - 2026-11-16
 
 ### Added

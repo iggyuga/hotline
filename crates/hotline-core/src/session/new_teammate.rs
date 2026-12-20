@@ -83,6 +83,7 @@ impl Room {
             effort_id: None,
             computer: None,
             background_work: None,
+            face_seed: None,
         };
         let persona = drafted_persona(&self.log, new_id(), draft)?;
         let agent = if persona.backend_id == HOTLINE_BACKEND_ID {
@@ -114,7 +115,7 @@ impl Room {
             }),
         )?;
         Ok(format!(
-            "{asked} {name} does not exist until the person says yes, so do not say it does. On yes, {name} is on the team and message_teammate reaches it by that name; on no, or if the card expires, no teammate is made."
+            "{asked} {name} does not exist until the person says yes, so do not say it does. On yes, {name} is on the team and send reaches it by that name; on no, or if the card expires, no teammate is made."
         ))
     }
 

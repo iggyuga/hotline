@@ -34,13 +34,13 @@ test("Settings leads the rail's dock, in the window's bottom-left corner", async
 				entries={[]}
 				selectedId={null}
 				seen={{}}
-				connection="open"
 				onSelect={() => {}}
 				onEdit={() => {}}
 				onDelete={() => {}}
 				onPin={() => {}}
+				onArrange={() => {}}
 				onLead={() => {}}
-				onAddDesk={() => {}}
+
 				onNew={() => {}}
 				settings={key}
 				search={<input aria-label="Search" />}

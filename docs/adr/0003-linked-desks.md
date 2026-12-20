@@ -1,6 +1,10 @@
 # ADR 0003: Linked desks trust each other's keys, not each other's owners
 
 - Status: Accepted
+- Amended on `proto/agent-inbox` (task-455): teammates reach each other
+  through their inbox ([agent-inbox.md](../design/agent-inbox.md)), which
+  does not cross a link yet, so cross-desk messaging below is refused there;
+  rosters still cross.
 - Date: 2026-10-13
 - Design: [design.md § Linked desks](../design.md#linked-desks),
   [security.md § Linked desks](../security.md#linked-desks-bro-177-adr-0003),
@@ -65,7 +69,12 @@ by id. A laptop behind NAT never has to be reached.
 
 It stays up by being dialled again: a closed or failed channel is redialled
 with jittered backoff from half a second to thirty, for as long as the link
-exists, including after the laptop restarts. Each side publishes its roster
+exists, including after the laptop restarts. A desk still away after five
+minutes is dialled every five from then on (amended 2026-12-08: a desk
+switched off for good was dialled every thirty seconds forever), so one that
+comes back reconnects by itself within minutes. Unlinking while a dial is
+opening drops that dial; a channel that finishes opening after the unlink is
+not registered. Each side publishes its roster
 when it changes (looked at every two seconds) and pings every 25; three
 quiet pings close it. A refusal of the laptop's key, under grizzly's pinned
 identity, is grizzly saying the link has ended, and the laptop ends it too.
@@ -93,8 +102,9 @@ about the laptop's crosses to grizzly.
 durable `exchange_pair` queue like any other. When the queue takes it up it
 is forwarded over the link; while the link is down it waits there, queued.
 On grizzly it enters grizzly's own queue as a request from
-`laptopId/clementine`, where Lou's `allowedSenders` and the person's
-first-contact card decide it exactly as for a local sender. The card is
+`laptopId/clementine`, where the person's Always for that sender on Lou
+(in force where Lou stands) and the person's first-contact card decide it
+exactly as for a local sender. The card is
 raised on Lou's tape, on grizzly: the sender has no tape there, and the
 sender's desk can neither raise, answer nor pre-approve it. A standing
 grant is kept on Lou by the qualified id.
@@ -160,6 +170,8 @@ the standing grants the person gave them, and takes their teammates out of
 ## Not decided here
 
 - Files in cross-desk threads: `send_file` and attachments do not cross.
+  (Amended in 0.51: an inbox item's files do, fetched by the receiving desk
+  once its person lets the item in; [agent-inbox.md](../design/agent-inbox.md#across-a-link-051).)
 - The voice dispatcher handing work to a linked desk.
 - The phone's view of links.
 - Linking two servers with no desktop in between: a server dials only a

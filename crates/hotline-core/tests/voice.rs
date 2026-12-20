@@ -1,4 +1,6 @@
 //! A scripted voice client uses the same door as the desktop.
+#![allow(clippy::disallowed_methods, reason = "tests start processes freely")]
+
 mod common;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -89,6 +91,7 @@ impl Dispatcher for ScriptDispatcher {
                 text: "Check the failing PR.".into(),
                 reply_to: None,
                 attachments: None,
+                about_item: None,
             })
             .await?;
         Ok("I am passing that to Mack.".into())
@@ -107,6 +110,7 @@ impl Dispatcher for ScriptDispatcher {
         &self,
         words: &str,
         written: &str,
+        _: &[String],
         instruction: &str,
         _: Arc<Budget>,
     ) -> Result<String, String> {
@@ -117,6 +121,19 @@ impl Dispatcher for ScriptDispatcher {
         assert_eq!(words, "ask Mack to check the failing PR");
         assert_eq!(written, UNTAGGED_REPLY);
         Ok(REWRITTEN.into())
+    }
+    async fn acknowledge(&self, _: &str, _: &str, _: Arc<Budget>) -> Result<String, String> {
+        unreachable!("these desks never turned acknowledging on")
+    }
+    async fn progress(
+        &self,
+        _: &str,
+        _: &str,
+        _: &str,
+        _: Option<&str>,
+        _: Arc<Budget>,
+    ) -> Result<String, String> {
+        unreachable!("these desks never turned acknowledging on")
     }
 }
 fn services() -> Services {
@@ -209,6 +226,9 @@ struct ScriptedFront {
     session: std::sync::Mutex<Option<RealtimeSession>>,
     config: std::sync::Mutex<Option<RealtimeConfig>>,
     delegates: bool,
+    /// The rate it hears at: 24 kHz, as Grok's and OpenAI's, unless a test
+    /// plays a front that hears at 16 kHz, as Gemini Live's.
+    input_rate: std::sync::atomic::AtomicU32,
 }
 #[async_trait::async_trait]
 impl Realtime for ScriptedFront {
@@ -224,6 +244,9 @@ impl Realtime for ScriptedFront {
     }
     fn delegates(&self) -> bool {
         self.delegates
+    }
+    fn input_rate(&self) -> u32 {
+        self.input_rate.load(std::sync::atomic::Ordering::SeqCst)
     }
     async fn open(&self, config: RealtimeConfig) -> Result<RealtimeSession, SpeechError> {
         *self.config.lock().unwrap() = Some(config);
@@ -260,6 +283,7 @@ async fn front_desk_with(front: bool, queue: usize, delegates: bool) -> FrontDes
         session: std::sync::Mutex::new(Some(session)),
         config: std::sync::Mutex::new(None),
         delegates,
+        input_rate: std::sync::atomic::AtomicU32::new(24_000),
     });
     let mut services = services();
     let dispatcher_calls = Arc::new(AtomicUsize::new(0));
@@ -330,8 +354,10 @@ async fn next_asked(asked: &mut tokio::sync::mpsc::Receiver<Asked>) -> Asked {
 mod voice {
     use super::*;
 
+    mod acknowledge;
     mod after_call;
     mod direct;
+    mod endpoint;
     mod front;
     mod front_state;
     mod front_tools;

@@ -29,6 +29,7 @@
 
 use super::*;
 use crate::contract::PlanUsage;
+use crate::driver::acp::antigravity;
 use crate::driver::acp::catalog::Catalog;
 use crate::driver::acp::models;
 use crate::driver::acp::plan::{Extent, as_of, catalogued, merged, readable};
@@ -303,6 +304,32 @@ impl Room {
         );
     }
 
+    /// A turn has ended: one of Antigravity's that ran, refused for nothing,
+    /// is proof its login's quota is not used up, so the limit a refusal said
+    /// is reached is let go, kept and shown alike.
+    pub(super) fn lift_limit_after_turn(&self, session: &Session, stop_reason: Option<&str>) {
+        // `failed` and `aborted` are the desk's words for a prompt that never got an answer,
+        // and a cancelled turn may have been stopped before Antigravity answered.
+        let ran = stop_reason.is_some_and(|reason| {
+            !matches!(reason, "refusal" | "failed" | "aborted" | "cancelled")
+        });
+        if session.backend_id != antigravity::ANTIGRAVITY || !ran {
+            return;
+        }
+        let limited = self.plan_of(&session.backend_id).is_some_and(|plan| {
+            plan.windows
+                .iter()
+                .any(|window| window.kind == antigravity::QUOTA_WINDOW)
+        });
+        if limited {
+            self.take_plan(
+                &session.backend_id,
+                antigravity::lifted(now_ms()),
+                Extent::Part,
+            );
+        }
+    }
+
     /// The logins some teammate runs on whose plan the desk reads.
     fn plan_backends(&self) -> Vec<String> {
         let mut backends: Vec<String> = room::roster(&self.log)
@@ -340,11 +367,13 @@ impl Room {
     /// Reads a login, unless both the reading kept is younger than
     /// `fresh_for` and its harness's models were listed in the last nine
     /// minutes, or the login is being read already, and takes what it gives.
+    /// A reading with no windows (only the plan's name, as Antigravity says
+    /// it when a session opens) is never fresh: it read no use.
     async fn read_login(&self, backend_id: &str, fresh_for: i64, how: PlanRead) {
         let now = now_ms();
         let fresh = self
             .plan_of(backend_id)
-            .is_some_and(|plan| now - plan.at < fresh_for);
+            .is_some_and(|plan| !plan.windows.is_empty() && now - plan.at < fresh_for);
         let listed = how == PlanRead::AfterTurn
             || !catalogued(backend_id)
             || models::catalog_at(self.log.root(), backend_id)
@@ -366,10 +395,43 @@ impl Room {
         }
     }
 
+    /// Lists the ChatGPT sign-ins again, behind this read, when a Codex
+    /// catalogue just read names a model their listings lack
+    /// ([`crate::desk::codex_news`]), and draws the teammates at rest on
+    /// Hotline Agent again when that changed a list. A room with no vault,
+    /// a test's, has no sign-ins; a test build lists nothing.
+    fn list_chatgpt_on_codex_news(&self, catalog: &Catalog) {
+        let Some(vault) = &self.vault else {
+            return;
+        };
+        if !crate::desk::codex_news(self.log.root(), vault, catalog)
+            || cfg!(feature = "test-support")
+        {
+            return;
+        }
+        let vault = Arc::downgrade(vault);
+        let room = lock(&self.me).clone();
+        tokio::spawn(async move {
+            let Some(vault) = vault.upgrade() else {
+                return;
+            };
+            if crate::desk::relist_chatgpt(&vault).await
+                && let Some(room) = room.upgrade()
+            {
+                room.redraw_resting(crate::driver::HOTLINE_BACKEND_ID);
+            }
+        });
+    }
+
     /// A harness's models with their levels, read out of band: kept beside
     /// what its sessions offered, and every teammate on it drawn again, so a
     /// model's effort can be chosen before any session of it has run.
     fn take_catalog(&self, backend_id: &str, catalog: Option<Catalog>) {
+        if backend_id == crate::driver::acp::plan::CODEX
+            && let Some(catalog) = &catalog
+        {
+            self.list_chatgpt_on_codex_news(catalog);
+        }
         if !models::take_catalog(self.log.root(), backend_id, catalog) {
             return;
         }

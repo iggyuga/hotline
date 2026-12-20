@@ -89,13 +89,21 @@ fn is_reserved_device_name(value: &str) -> bool {
 
 /// New managed names use the portable component. A path-safe raw predecessor
 /// still wins when it already exists, so files written before this encoding
-/// continue in place rather than splitting their history.
+/// continue in place rather than splitting their history. Only a name that
+/// is one plain part of a path may be a predecessor: `.` and `..` (with no
+/// suffix, the folder itself or the one above it, which always exist) and,
+/// on Windows, a name with a `:` never are.
 fn managed_path(directory: &Path, logical: &str, suffix: &str) -> PathBuf {
     let encoded = directory.join(format!("{}{suffix}", encode_file_component(logical)));
     if encoded == directory.join(format!("{logical}{suffix}")) {
         return encoded;
     }
-    if !logical.contains(['/', '\\']) {
+    let plain = !logical.is_empty()
+        && logical != "."
+        && logical != ".."
+        && !logical.contains(['/', '\\'])
+        && !(cfg!(windows) && logical.contains(':'));
+    if plain {
         let legacy = directory.join(format!("{logical}{suffix}"));
         if legacy.exists() && !encoded.exists() {
             return legacy;
@@ -107,8 +115,7 @@ fn managed_path(directory: &Path, logical: &str, suffix: &str) -> PathBuf {
 /// The room's own stream: the roster, the settings, and everything else the
 /// room remembers. One file and no epochs — only a tape is shipped by segment,
 /// so only a tape needs them. It replaces the previous edition's `store.sqlite`
-/// and `settings.json`, which the importer will read from a directory it is
-/// given rather than from here.
+/// and `settings.json`.
 pub fn room_path(root: &Path) -> PathBuf {
     root.join("room.jsonl")
 }
@@ -135,10 +142,56 @@ pub fn acp_started_path(root: &Path) -> PathBuf {
     root.join("cache").join("acp-started.json")
 }
 
+/// What the desk keeps of one teammate about Grok Build, one empty file per
+/// teammate and fact, so each is set and taken with one create or one
+/// remove, which two starts racing cannot both win: `told-approves` (told
+/// once that its CLI approves everything by its own settings), `from-cursor`
+/// (moved over from Cursor, which picks the legacy Cursor CLI over the
+/// legacy Grok CLI for it) and `untold-move` (moved over, its first Grok
+/// Build session not yet opened). The file is named by the teammate's id in
+/// hex, since a linked desk's ids hold a `/`.
+pub fn grok_build_mark(root: &Path, fact: &str, persona_id: &str) -> PathBuf {
+    let name: String = persona_id
+        .bytes()
+        .map(|byte| format!("{byte:02x}"))
+        .collect();
+    root.join("grok-build").join(fact).join(name)
+}
+
 /// The models each ACP agent last reported on this machine, and when, so the
 /// picker can list them before a teammate runs on the agent. A cache.
 pub fn acp_models_path(root: &Path) -> PathBuf {
     root.join("cache").join("acp-models.json")
+}
+
+/// Where each version of the Codex ACP adapter keeps the Codex it ships
+/// with, by the adapter's npm package: the `package.json` of that Codex, as
+/// the adapter itself resolves it in npx's cache. A cache: deleting it costs
+/// one `npx` run per adapter version, after which its next start may run
+/// the Codex installed on the desk instead.
+pub fn codex_bundled_path(root: &Path) -> PathBuf {
+    root.join("cache").join("codex-bundled.json")
+}
+
+/// What models.dev said of the wired providers' models, gathered over every
+/// fetch this desk made, and when it last fetched. A cache: deleting it
+/// leaves the snapshot the build carries until the next fetch.
+pub fn models_dev_path(root: &Path) -> PathBuf {
+    root.join("cache").join("models-dev.json")
+}
+
+/// When the desk last listed its connections' models again as it started,
+/// so it does that at most twice a day whether or not models.dev answers.
+/// A cache: deleting it costs one listing at the next start.
+pub fn listings_at_path(root: &Path) -> PathBuf {
+    root.join("cache").join("listings-at.json")
+}
+
+/// What briefing each reopenable ACP session was last given, one small file
+/// per backend and session, so a session reopened on a new process is not
+/// told it twice. A cache: deleting it costs one briefing per session.
+pub fn acp_briefed_dir(root: &Path) -> PathBuf {
+    root.join("cache").join("acp-briefed")
 }
 
 /// The latest plan usage reading of each harness login on this desk, by the
@@ -151,13 +204,53 @@ pub fn plan_usage_path(root: &Path) -> PathBuf {
 /// The empty folder a harness's CLI is started in to read its login's plan,
 /// one per agent. No session is opened there and nothing is written.
 pub fn plan_read_dir(root: &Path, backend_id: &str) -> PathBuf {
-    root.join("cache").join("plan-read").join(backend_id)
+    root.join("cache")
+        .join("plan-read")
+        .join(one_name(backend_id))
 }
 
 /// The empty folders the daily look at an agent's models opens its session
 /// in, one per agent. Nothing is asked of the agent there.
 pub fn acp_look_dir(root: &Path, backend_id: &str) -> PathBuf {
-    root.join("cache").join("acp-look").join(backend_id)
+    root.join("cache")
+        .join("acp-look")
+        .join(one_name(backend_id))
+}
+
+/// The empty folder an adapter fetched through `npx` or `uvx` is started in,
+/// one per teammate. `npx` takes its working folder as a project and reads
+/// its `.npmrc` and `node_modules/`, so the teammate's own folder, which the
+/// teammate can write, would choose what runs. One per teammate, so an
+/// adapter that wrongly works in its own folder cannot mix two teammates.
+pub fn acp_start_dir(root: &Path, persona_id: &str) -> PathBuf {
+    root.join("cache")
+        .join("acp-start")
+        .join(one_name(persona_id))
+}
+
+/// The folder the desk runs its harness update checks and updates in
+/// (`npm view`, `npm install -g`, a CLI's `--version`), so they do not run
+/// wherever the desk was started: `npm` reads the `.npmrc` of the folder it
+/// runs in. Nothing is kept there.
+pub fn harness_updates_dir(root: &Path) -> PathBuf {
+    root.join("cache").join("harness-updates")
+}
+
+/// Where a teammate's tools leave the whole of an output too long to hand
+/// back, a folder per teammate, its id made one plain name.
+pub fn tool_output_dir(root: &Path, persona_id: &str) -> PathBuf {
+    root.join("tool-output").join(one_name(persona_id))
+}
+
+/// Any id or name from a record as one plain folder name: its encoding, or
+/// `%` for an empty one, which no encoding makes. Ids this edition mints are
+/// their own encoding.
+pub fn one_name(value: &str) -> String {
+    if value.is_empty() {
+        "%".to_string()
+    } else {
+        encode_file_component(value)
+    }
 }
 
 /// Where the desktop app writes what it would otherwise print: `[startup]`
@@ -165,6 +258,13 @@ pub fn acp_look_dir(root: &Path, backend_id: &str) -> PathBuf {
 /// it, `hotline.log.1`.
 pub fn logs_dir(root: &Path) -> PathBuf {
     root.join("logs")
+}
+
+/// Every finished round of a Hotline Agent turn, one JSON line each, with the
+/// tokens it used: what a turn's summed record cannot say. Held to a cap,
+/// with one previous file as `rounds.jsonl.1`, and never backed up.
+pub fn rounds_log(root: &Path) -> PathBuf {
+    logs_dir(root).join("rounds.jsonl")
 }
 
 /// Agents the ACP registry ships as prebuilt archives, unpacked one folder per
@@ -425,6 +525,68 @@ pub fn asides_path(root: &Path, persona_id: &str) -> Option<PathBuf> {
     valid_persona_id(persona_id).then(|| asides_dir(root).join(format!("{persona_id}.jsonl")))
 }
 
+/// Where each teammate's inbox is kept, one file per teammate.
+pub fn inbox_dir(root: &Path) -> PathBuf {
+    root.join("inbox")
+}
+
+/// The file the items sent to a teammate are written to, named by the
+/// teammate's id. For a teammate on a linked desk (`deskId/personaId`) it is
+/// what this desk keeps of the items its own teammates sent there, each with
+/// where it stands on its way (`InboxItem::crossing`), named
+/// `deskId@personaId`: `@` is in no id a room mints, so no teammate's own
+/// inbox can share the file.
+pub fn inbox_path(root: &Path, persona_id: &str) -> Option<PathBuf> {
+    if let Some((desk, persona)) = split(persona_id) {
+        return Some(inbox_dir(root).join(format!("{desk}@{persona}.jsonl")));
+    }
+    valid_persona_id(persona_id).then(|| inbox_dir(root).join(format!("{persona_id}.jsonl")))
+}
+
+/// Every teammate on a linked desk this desk keeps sent items for, by its
+/// qualified id ([`inbox_path`]), in no particular order.
+pub fn linked_inboxes(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(inbox_dir(root)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let (desk, persona) = name.strip_suffix(".jsonl")?.split_once('@')?;
+            let id = qualified(desk, persona);
+            is_linked(&id).then_some(id)
+        })
+        .collect()
+}
+
+/// Every teammate of this desk that has an inbox here, by its id, deleted
+/// ones included, in no particular order: what a linked desk is owed a
+/// receipt for can be in the inbox of a teammate no longer on the roster.
+pub fn local_inboxes(root: &Path) -> Vec<String> {
+    let Ok(entries) = std::fs::read_dir(inbox_dir(root)) else {
+        return Vec::new();
+    };
+    entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name().into_string().ok()?;
+            let id = name.strip_suffix(".jsonl")?;
+            valid_persona_id(id).then(|| id.to_string())
+        })
+        .collect()
+}
+
+/// Where each teammate's living open loops are kept, one file per teammate.
+pub fn loops_dir(root: &Path) -> PathBuf {
+    root.join("loops")
+}
+
+/// The file a teammate's open loops are written to, named by the teammate's id.
+pub fn loops_path(root: &Path, persona_id: &str) -> Option<PathBuf> {
+    valid_persona_id(persona_id).then(|| loops_dir(root).join(format!("{persona_id}.jsonl")))
+}
+
 /// Where jobs keep their threads, one file per job.
 pub fn jobs_dir(root: &Path) -> PathBuf {
     root.join("jobs")
@@ -523,6 +685,23 @@ pub fn avatar_path(root: &Path, persona_id: &str, hash: &str) -> Option<PathBuf>
 mod tests {
     use super::*;
 
+    /// A teammate's start folder is one plain name directly under
+    /// `cache/acp-start`, whatever its id holds: no separator and no `..`
+    /// can take it anywhere else in the desk's folder or out of it.
+    #[test]
+    fn a_start_folder_is_one_name_under_the_cache() {
+        let root = Path::new("/desk");
+        let under = root.join("cache").join("acp-start");
+        for id in ["ada", "..", ".", "../ada", "a/b", "a\\b", "desk/lou", ""] {
+            let folder = acp_start_dir(root, id);
+            assert_eq!(folder.parent(), Some(under.as_path()), "{id}");
+            let name = folder.file_name().unwrap().to_str().unwrap();
+            assert!(name != "." && name != "..", "{id}: {name}");
+            assert!(!name.contains(['/', '\\']), "{id}: {name}");
+        }
+        assert_ne!(acp_start_dir(root, "ada"), acp_start_dir(root, "lou"));
+    }
+
     #[test]
     fn a_qualified_id_names_a_desk_and_a_teammate_and_nothing_else() {
         assert_eq!(
@@ -542,6 +721,37 @@ mod tests {
         ] {
             assert_eq!(split(not), None, "{not}");
         }
+    }
+
+    /// What this desk keeps of the items sent to a teammate on a linked desk
+    /// is one file beside its own teammates' inboxes, under a name none of
+    /// theirs can have, and it is found again by that teammate's id.
+    #[test]
+    fn a_linked_teammates_inbox_is_one_file_no_local_teammate_can_share() {
+        let root = tempfile::tempdir().unwrap();
+        let lou = inbox_path(root.path(), "grizzly-desk/lou").unwrap();
+        assert_eq!(lou.parent(), Some(inbox_dir(root.path()).as_path()));
+        assert_eq!(lou.file_name().unwrap(), "grizzly-desk@lou.jsonl");
+        assert!(!valid_persona_id("grizzly-desk@lou"));
+        for bad in [
+            "grizzly/lou/x",
+            "../lou",
+            "gr.izzly/lou",
+            "/lou",
+            "lou@grizzly",
+        ] {
+            assert_eq!(inbox_path(root.path(), bad), None, "{bad}");
+        }
+        std::fs::create_dir_all(inbox_dir(root.path())).unwrap();
+        for name in [
+            "grizzly-desk@lou.jsonl",
+            "ada.jsonl",
+            "x@..jsonl",
+            "a@b@c.jsonl",
+        ] {
+            std::fs::write(inbox_dir(root.path()).join(name), "").unwrap();
+        }
+        assert_eq!(linked_inboxes(root.path()), ["grizzly-desk/lou"]);
     }
 
     #[test]
@@ -602,5 +812,39 @@ mod tests {
         assert_eq!(encode_file_component("CON"), "%43ON");
         assert_eq!(encode_file_component("com1.txt"), "%63om1.txt");
         assert_eq!(encode_file_component("console"), "console");
+    }
+
+    /// Shield's fifth pass, V2: a raw name that is already on disk is kept
+    /// for a name made before the encoding, but `.` and `..` always are, so
+    /// they never name the folder itself or the data root above it.
+    #[test]
+    fn dot_names_never_take_the_legacy_raw_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(workspaces_dir(root)).unwrap();
+        std::fs::create_dir_all(avatars_dir(root)).unwrap();
+        std::fs::create_dir_all(transcripts_dir(root)).unwrap();
+        std::fs::create_dir_all(sent_files_dir(root)).unwrap();
+        for id in [".", ".."] {
+            let encoded = encode_file_component(id);
+            assert_eq!(
+                default_workspace(root, id),
+                workspaces_dir(root).join(&encoded)
+            );
+            assert_eq!(avatar_dir(root, id), avatars_dir(root).join(&encoded));
+            assert_eq!(
+                transcript_segments_dir(root, id),
+                transcripts_dir(root).join(&encoded)
+            );
+            if let Some(sent) = sent_file_dir(root, id, "e1") {
+                assert_eq!(sent, sent_files_dir(root).join(&encoded).join("e1"));
+            }
+        }
+        // A plain legacy name on disk still wins.
+        std::fs::create_dir_all(workspaces_dir(root).join("100%")).unwrap();
+        assert_eq!(
+            default_workspace(root, "100%"),
+            workspaces_dir(root).join("100%")
+        );
     }
 }

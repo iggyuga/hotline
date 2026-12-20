@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { Root } from "react-dom/client";
-import type { Persona, SessionInfo } from "../src/generated/contract";
+import type { Persona } from "../src/generated/contract";
 import { installDom } from "./dom";
 
 // Rendering needs the shell's platform and motion preference, not a live desk.
@@ -12,11 +12,7 @@ const { replaceDesks, wireFor } = await import("../src/desks");
 const persona: Persona = {
 	id: "ada", name: "Ada", goal: "", backendId: "hotline", cwd: "/work/ada",
 	mcpPolicy: { mode: "none", serverIds: [] }, skillPolicy: { mode: "none", names: [] },
-	backgroundWork: false, allowedSenders: [], sessionCheckpoints: [], createdAt: 1, updatedAt: 1,
-};
-const session: SessionInfo = {
-	personaId: "ada", state: "idle", contextRestored: false, models: [], modes: [], configs: [], slashCommands: [],
-	capabilities: { activeInput: false, loadSession: false, resume: false, fork: false, mcpHttp: false, image: false, additionalDirectories: false },
+	backgroundWork: false, sessionCheckpoints: [], createdAt: 1, updatedAt: 1,
 };
 
 class NoResize {
@@ -78,14 +74,14 @@ afterEach(async () => {
 });
 
 const { AgentSay } = await import("../src/components/transcript/Bubbles");
-const { bubbleChoices, ownBubble } = await import("../src/bubbles");
+const { bubbleChoices, glowOf, ownBubble } = await import("../src/bubbles");
 const { peopleOf } = await import("../src/avatars");
 const { faceHue } = await import("../src/ui/Avatar");
 
 async function mount(who: Persona) {
 	await act(async () => {
 		root.render(
-			<Teammate persona={who} session={session} jobs={[]} roster={[]} focusSchedules={false} onClose={() => {}} onDeleted={() => {}} onOpenThread={() => {}} />,
+			<Teammate persona={who} jobs={[]} roster={[]} onSection={() => {}} onOpenInbox={() => {}} onDeleted={() => {}} />,
 		);
 	});
 }
@@ -140,6 +136,22 @@ describe("a teammate's bubble", () => {
 		let id = "a";
 		while (faceHue(id) !== 0) id += "a";
 		expect(bubbleChoices(id).map((one) => one.id)).toEqual(["grey", "lime", "green", "teal", "blue", "violet", "pink"]);
+	});
+
+	test("a conversation's light is the teammate's bubble hue, gold for a gold face, and none only when grey was picked", async () => {
+		const gold = ["a", "b", "c", "d", "e", "f", "g", "h"].find((id) => ownBubble(id) === "grey")!;
+		const hued = ["a", "b", "c", "d", "e", "f", "g", "h"].find((id) => ownBubble(id) !== "grey")!;
+		expect(glowOf(undefined, hued)).toBe(ownBubble(hued) as "lime");
+		expect(glowOf("violet", hued)).toBe("violet");
+		expect(glowOf("violet", gold)).toBe("violet");
+		expect(glowOf(undefined, gold)).toBe("gold");
+		// A name this window does not know is no pick, as for the bubble.
+		expect(glowOf("gold", gold)).toBe("gold");
+		expect(glowOf("grey", gold)).toBeUndefined();
+		expect(glowOf("grey", hued)).toBeUndefined();
+		// The conversation wears it, for tokens.css and index.css to draw.
+		const source = await Bun.file(new URL("../src/components/Conversation.tsx", import.meta.url)).text();
+		expect(source).toContain('<section className="conversation pane" data-glow={glowOf(persona.bubble, persona.id)}');
 	});
 
 	test("colours that teammate's replies, and leaves a grey one without a colour of its own", async () => {

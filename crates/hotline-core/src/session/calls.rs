@@ -13,14 +13,17 @@ pub(super) struct CallClosing {
     ticket: String,
     threads: Vec<ThreadId>,
     posted_after: usize,
+    /// The work threads these calls started as helpers, by key: what they
+    /// post in the interval is this call's, unlike what any other work
+    /// thread of the teammate's posts meanwhile.
+    helpers: Vec<String>,
 }
 
 const SUMMARY_CURSOR: &str = "call-closing-note";
 
 impl Room {
     pub(super) fn call_instruction(&self, thread: &ThreadId) -> String {
-        lock(&self.voice)
-            .upgrade()
+        self.calls()
             .and_then(|calls| {
                 calls
                     .thread_origin(thread)
@@ -30,8 +33,7 @@ impl Room {
     }
 
     pub(crate) fn lead_call(&self, persona: &str, thread: &ThreadId) -> bool {
-        lock(&self.voice)
-            .upgrade()
+        self.calls()
             .is_some_and(|calls| calls.lead_call(persona, thread))
     }
 
@@ -66,6 +68,7 @@ impl Room {
                 ticket: new_id(),
                 threads: Vec::new(),
                 posted_after: self.tape(persona).len(),
+                helpers: Vec::new(),
             });
         closing.ticket = new_id();
         if !closing.threads.contains(thread) {
@@ -92,7 +95,16 @@ impl Room {
             asked_in: None,
             request: None,
             run_kind: None,
+            from_item: None,
         });
+    }
+
+    /// A live call to `persona` started the helper `thread`: what it posts
+    /// before the closing note is that call's work, delivered.
+    pub(super) fn call_started_helper(&self, persona: &str, thread: &ThreadId) {
+        if let Some(closing) = lock(&self.call_closings).get_mut(persona) {
+            closing.helpers.push(thread.key.clone());
+        }
     }
 
     pub(crate) fn call_spoken(
@@ -118,14 +130,18 @@ impl Room {
         true
     }
 
+    /// A line of a call, written as it is said. The calls write it with
+    /// their call list held, so it takes no lock of the room's that the room
+    /// holds while it asks the calls or writes a card they are told of: the
+    /// person's own line counts as hearing from them, as a typed line does,
+    /// once the calls have let go (`CallRoom::person_heard`), since that
+    /// takes the exchange lock.
     pub(crate) fn call_said(&self, thread: &ThreadId, persona: &str, line: &Value) {
         self.threads().write(thread, persona, line);
     }
 
     pub(super) fn attached_voice(&self, thread: &ThreadId) -> Option<crate::voice::Origin> {
-        lock(&self.voice)
-            .upgrade()
-            .and_then(|voice| voice.thread_origin(thread))
+        self.calls().and_then(|voice| voice.thread_origin(thread))
     }
 
     /// Capture the turn at disconnection, before the asynchronous call log
@@ -145,6 +161,8 @@ impl Room {
         _ts: i64,
     ) {
         let Some(room) = self.this() else { return };
+        self.let_go_of_unused_call(thread);
+        self.post_ended_call_inbox(persona);
         let ticket = new_id();
         {
             let mut closings = lock(&self.call_closings);
@@ -196,6 +214,8 @@ impl Room {
                         note: "The calls ended, but I could not prepare their summary. Open the linked calls for the conversation and finished work.".into(),
                         status: crate::contract::ChapterStatus::InProgress,
                         tags: Vec::new(),
+                        loop_updates: Vec::new(),
+                        resolved_loops: Vec::new(),
                     });
                     // A model cannot infer missing work from an interrupted spoken rendition.
                     if !posted.is_empty() && claims_missing_result(&note.note) {
@@ -217,8 +237,9 @@ impl Room {
                 {
                     continue;
                 }
-                // Claim publication atomically with call admission, without holding this
-                // lock across voice lookups (call start holds the voice lock first).
+                // Claim publication atomically with call admission, which takes this
+                // lock in `call_began`. It is let go before anything asks the calls, so
+                // it never waits on the call list.
                 {
                     let mut closings = lock(&room.call_closings);
                     if closings
@@ -229,10 +250,15 @@ impl Room {
                     }
                     closings.remove(&persona);
                 }
+                // What runs is said from the room as the note posts, in the
+                // chat alone; the link and the call keep the note, which does
+                // not go stale. The note model is told to say nothing of work
+                // still going; its words are not filtered, so a sentence that
+                // only mentions "pending" is never lost.
                 if let Some(note) = &note {
                     let post = Post {
                         sources: closing.threads.clone(),
-                        ..Post::words(&note.note)
+                        ..Post::words(&with_running(&note.note, &room.running_work(&persona)))
                     };
                     if room.post(&persona, &thread, post).is_err() {
                         return;
@@ -271,12 +297,20 @@ impl Room {
         self.tape(persona)
             .into_iter()
             .skip(closing.posted_after)
+            // A helper started on the call posts from its work thread: what it
+            // posted, and was said on the call, is in the chat already. Any
+            // other work thread's post is not this call's.
             .filter(|event| {
                 event["kind"] == "agent"
-                    && closing.threads.iter().any(|thread| {
-                        event["from"]["thread"] == thread.key
-                            && event["from"]["kind"] == thread.kind.name()
-                    })
+                    && ((event["from"]["kind"] == ThreadKind::Side.name()
+                        && closing
+                            .helpers
+                            .iter()
+                            .any(|key| event["from"]["thread"] == key.as_str()))
+                        || closing.threads.iter().any(|thread| {
+                            event["from"]["thread"] == thread.key
+                                && event["from"]["kind"] == thread.kind.name()
+                        }))
             })
             .collect()
     }
@@ -355,6 +389,23 @@ impl Room {
     }
 }
 
+/// A closing note as it posts: with what runs for the teammate now, by
+/// title, when anything does. With nothing running it says nothing of
+/// pending work.
+fn with_running(note: &str, running: &hotline_voice::call_room::RunningWork) -> String {
+    let titles: Vec<&str> = running
+        .main
+        .iter()
+        .chain(&running.helpers)
+        .map(|item| item.title.trim().trim_end_matches(['.', '!', '?']))
+        .collect();
+    if titles.is_empty() {
+        note.to_string()
+    } else {
+        format!("{note}\n\nStill running: {}.", titles.join(", "))
+    }
+}
+
 /// Three short paragraphs fit in chat; longer answers belong behind the link.
 fn short_call_post(text: &str) -> bool {
     text.chars().count() <= 900
@@ -365,9 +416,13 @@ fn short_call_post(text: &str) -> bool {
             <= 3
 }
 
-/// Finished work belongs in the closing account even when no voice read it aloud.
+/// Finished work belongs in the closing account even when no voice read it
+/// aloud, and so does what a cut says was never heard: a spoken line kept
+/// whole on the thread is not proof it was said to its end.
 fn call_content(event: &Value) -> bool {
-    crate::store::chapters::is_message(event) || event["toolKind"] == "work_result"
+    crate::store::chapters::is_message(event)
+        || event["toolKind"] == "work_result"
+        || event["interrupted"] == true
 }
 
 fn claims_missing_result(note: &str) -> bool {
@@ -382,4 +437,37 @@ fn claims_missing_result(note: &str) -> bool {
     ]
     .iter()
     .any(|claim| lower.contains(claim))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hotline_voice::call_room::{RunningWork, WorkItem};
+
+    fn item(title: &str) -> WorkItem {
+        WorkItem {
+            id: "a1b2c3d4".into(),
+            title: title.into(),
+            started_ms: 0,
+            last: None,
+        }
+    }
+
+    /// A closing note says what runs from the room alone, and with nothing
+    /// running adds nothing. The note model's words are kept as written: a
+    /// true sentence that mentions "pending" is not dropped (L6b).
+    #[test]
+    fn a_closing_note_names_what_runs_and_keeps_the_models_words() {
+        let note =
+            "Harbour plan: agreed on the beacon repair. George approved the pending invoice.";
+        assert_eq!(with_running(note, &RunningWork::default()), note);
+        let running = RunningWork {
+            main: Some(item("Survey the harbour")),
+            helpers: vec![item("Boat count")],
+        };
+        assert_eq!(
+            with_running("Agreed.", &running),
+            "Agreed.\n\nStill running: Survey the harbour, Boat count."
+        );
+    }
 }

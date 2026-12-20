@@ -18,11 +18,15 @@ let root: Root;
 let container: HTMLDivElement;
 let teardown: () => Promise<void>;
 let saved: string[];
+let kept: number[];
+let limits: number[];
 
 beforeEach(() => {
 	({ teardown } = installDom());
 	spyOn(wire, "command").mockImplementation((async () => []) as typeof wire.command);
 	saved = [];
+	kept = [];
+	limits = [];
 	container = document.createElement("div");
 	document.body.append(container);
 	root = createRoot(container);
@@ -36,13 +40,17 @@ async function mount(personName: string) {
 		root.render(
 			<GeneralSection
 				personName={personName}
-				onPersonName={(name) => saved.push(name)}
+				onPersonName={async (name) => saved.push(name) > 0}
 				accent="mint"
 				onAccent={() => {}}
 				idleHours={24}
 				defaultBackendId="hotline"
 				defaultModelId={null}
-				onIdleHours={() => {}}
+				onIdleHours={async () => true}
+				keepDays={30}
+				onKeepDays={async (days) => kept.push(days) > 0}
+				quietTurns={20}
+				onQuietTurns={async (turns) => limits.push(turns) > 0}
 				linkPreviews
 				onLinkPreviews={() => {}}
 				onBackend={() => {}}
@@ -72,4 +80,31 @@ test("leaving with the name unchanged saves nothing", async () => {
 	await mount("Ada");
 	await act(async () => root.unmount());
 	expect(saved).toEqual([]);
+});
+
+test("closed messages are kept 30 days by default, and a whole number of days typed is saved", async () => {
+	await mount("Ada");
+	const field = container.querySelector<HTMLInputElement>("#setting-keep-days")!;
+	expect(field.value).toBe("30");
+	expect(container.querySelector("label[for=setting-keep-days] .set-row-name")?.textContent).toBe("Keep closed messages");
+	// The unit is the row's quiet line; the box stands on the right edge alone.
+	expect(container.querySelector("label[for=setting-keep-days] .set-row-detail")?.textContent).toBe("Days after they close");
+	await act(async () => type(field, "0"));
+	await act(async () => type(field, "7.5"));
+	expect(kept).toEqual([]);
+	await act(async () => type(field, "60"));
+	expect(kept).toEqual([60]);
+});
+
+test("a teammate is paused once it works 20 times an hour without you by default, and a whole number typed is saved", async () => {
+	await mount("Ada");
+	const field = container.querySelector<HTMLInputElement>("#setting-quiet-turns")!;
+	expect(field.value).toBe("20");
+	expect(container.querySelector("label[for=setting-quiet-turns] .set-row-name")?.textContent).toBe("Pause a teammate after");
+	expect(container.querySelector("label[for=setting-quiet-turns] .set-row-detail")?.textContent).toBe("Turns an hour without you");
+	await act(async () => type(field, "0"));
+	await act(async () => type(field, "2.5"));
+	expect(limits).toEqual([]);
+	await act(async () => type(field, "40"));
+	expect(limits).toEqual([40]);
 });

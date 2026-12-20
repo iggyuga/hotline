@@ -1,4 +1,4 @@
-import { useEffect, useReducer, useRef, useState } from "react";
+import { type ReactNode, useEffect, useReducer, useRef, useState } from "react";
 import type { Credential, CredentialKind, Provider, ProviderJob } from "../generated/contract";
 import { CheckIcon, ChevronRightIcon, CopyIcon } from "../icons";
 import { openLink, writeClipboard } from "../native";
@@ -6,8 +6,20 @@ import { Refusal, refused, type Refused } from "../ui/Refusal";
 import { formOf, restingAfter, signInBusy, signInStep } from "../signIn";
 import { wire } from "../wire";
 import { CustomProviderForm } from "./CustomProviderForm";
+import { Group } from "./settings/Group";
+import { FormFoot, FormRow, Glyph, OpenRow, PrimaryButton, Row, TextKey } from "./settings/Rows";
 
 const SIGN_IN_FAILED = "Sign-in failed";
+
+/** A form's one key, for a foot that draws its own: its words, and whether it waits. Pressed, it submits the form. */
+type FootKey = { label: string; disabled: boolean };
+
+/**
+ * A foot drawn by whoever holds the form (the setup wizard), in place of
+ * every Cancel: its own way out, and the form's one key when it has one,
+ * with the form's quiet note. Inside the form, so the key submits it.
+ */
+export type ConnectFoot = (key: FootKey | null, note?: string) => ReactNode;
 
 /**
  * Connecting one provider, in place: the method when it offers more than
@@ -23,15 +35,22 @@ export function ConnectProvider({
 	provider,
 	replacing,
 	label,
+	flat = false,
+	foot,
 	onConnected,
 	onCancel,
 }: {
 	provider: Provider;
+	/** Flat only: the holder's own foot, one way out for every state, so no Cancel is drawn; and the sign-in's group needs no title. */
+	foot?: ConnectFoot | undefined;
+	/** Drawn on a settings page: its groups and rows (settings/Rows.tsx), not the welcome's cards. */
+	flat?: boolean;
 	/** The connection being replaced, for a custom edit or a sign-in again. */
 	replacing?: Credential | undefined;
 	/** The name a new account starts with: the provider's, numbered when it already has one. */
 	label?: string | undefined;
-	onConnected(made: Credential): void;
+	/** `notNamed` when the connection was made but the desk would not give it `label`: said where the person lands. */
+	onConnected(made: Credential, notNamed?: Refused): void;
 	onCancel(): void;
 }) {
 	const initial = provider.credentialKinds.length === 1 ? (provider.credentialKinds[0] ?? null) : null;
@@ -50,15 +69,21 @@ export function ConnectProvider({
 	const finish = async (created: Credential) => {
 		if (finished.current) return;
 		finished.current = true;
-		// Another account of a provider already connected starts on its own name.
+		// Another account of a provider already connected starts on its own
+		// name. The connection is made either way, so a refused name does not
+		// fail it: the account keeps the provider's name, and the caller says so.
+		let notNamed: Refused | undefined;
 		const made =
 			label !== undefined && label !== created.label
-				? await wire.command("credential.rename", { id: created.id, label }).catch(() => created)
+				? await wire.command("credential.rename", { id: created.id, label }).catch((error: unknown) => {
+						notNamed = refused("Couldn't name this account", error);
+						return created;
+					})
 				: created;
 		if (provider.modelDiscovery && made.providerId !== "ollama" && made.providerId !== "github-copilot") {
 			await wire.command("credential.refresh_models", { providerId: made.providerId }).catch(() => {});
 		}
-		onConnected(made);
+		onConnected(made, notNamed);
 		// Still mounted: the form is free again rather than busy for good.
 		finished.current = false;
 		step({ type: "reset" });
@@ -167,7 +192,69 @@ export function ConnectProvider({
 	};
 
 	if (provider.id === "openai-compatible") {
-		return <CustomProviderForm key={replacing?.id ?? "new"} credential={replacing} onSaved={(made) => void finish(made)} onCancel={onCancel} />;
+		return <CustomProviderForm key={replacing?.id ?? "new"} flat={flat} foot={flat ? foot : undefined} credential={replacing} onSaved={(made) => void finish(made)} onCancel={onCancel} />;
+	}
+
+	if (flat) {
+		const waiting = flow.k === "preparing" || flow.k === "waiting" || (flow.k === "finishing" && form.k === "choosing");
+		const said = refusal !== null && <Refusal {...refusal} />;
+		// A form with a key of its own draws the holder's foot itself, under its fields and what was said.
+		const formed = form.k === "entering" && (form.kind === "local" || form.kind === "api_key");
+		return (
+			<>
+				{form.k === "choosing" && (flow.k === "choosing" || flow.k === "refused") && (
+					// Under a head that already names the service, the holder's form needs no label over its ways in either.
+					<Group title={foot === undefined ? "Connect with" : undefined} label="Connect with">
+						{provider.credentialKinds.map((kind) => (
+							<OpenRow
+								key={kind}
+								title={provider.id === "xai" && kind === "oauth" ? "SuperGrok or X Premium+" : connectionMethod(kind)}
+								detail={kind === "oauth" ? "Finish in your browser" : kind === "local" ? "A server you run" : "Paste a key"}
+								disabled={busy}
+								onOpen={() => (kind === "oauth" ? void signIn() : step({ type: "enter", kind }))}
+							/>
+						))}
+					</Group>
+				)}
+				{form.k === "entering" && form.kind === "local" && <LocalProviderForm flat foot={foot} said={said} busy={busy} onSave={(url) => void connectLocal(url)} onCancel={onCancel} />}
+				{form.k === "entering" && form.kind === "api_key" && <KeyForm flat foot={foot} said={said} provider={provider} busy={busy} onSave={(secret) => void saveKey(secret)} onCancel={onCancel} />}
+				{waiting && (
+					// Under a head that already names the service, the group says nothing more.
+					<Group title={foot === undefined ? "Sign in" : undefined} label="Sign in">
+						{login === null ? (
+							<Row glyph={<Glyph state="warn" />} title={flow.k === "finishing" ? "Finishing sign-in…" : "Preparing sign-in…"} />
+						) : (
+							<>
+								{login.userCode !== "" && (
+									<Row title={<span className="set-code selectable">{login.userCode}</span>} detail="Your code">
+										<CopyCode flat code={login.userCode} />
+									</Row>
+								)}
+								<OpenRow external title={`Open ${provider.name} sign-in`} detail={login.userCode ? "Opening copies the code" : "Finish in your browser"} onOpen={() => void openSignIn(login)} />
+								<Row glyph={<Glyph state="warn" />} title="Waiting for sign-in…" />
+							</>
+						)}
+					</Group>
+				)}
+				{foot === undefined ? (
+					<>
+						{said}
+						{waiting && (
+							<FormFoot>
+								<TextKey onClick={() => void cancelLogin()}>Cancel</TextKey>
+							</FormFoot>
+						)}
+					</>
+				) : (
+					!formed && (
+						<>
+							{said}
+							{foot(null)}
+						</>
+					)
+				)}
+			</>
+		);
 	}
 
 	return (
@@ -219,7 +306,7 @@ export function ConnectProvider({
 										Open {provider.name} sign-in
 									</button>
 								</div>
-								<p className="group-row text-sm text-ink-3">Waiting for you to sign in…</p>
+								<p className="group-row text-sm text-ink-3">Waiting for sign-in…</p>
 							</>
 						)}
 						<div className="group-row justify-end">
@@ -228,7 +315,7 @@ export function ConnectProvider({
 							</button>
 						</div>
 					</div>
-					<p className="group-hint">{login?.userCode ? "Opening the page copies the code. Paste it there." : "Finish signing in with your browser, then return here."}</p>
+					<p className="group-hint">{login?.userCode ? "Opening copies the code" : "Finish in your browser"}</p>
 				</section>
 			)}
 			{refusal !== null && <Refusal {...refusal} />}
@@ -244,31 +331,23 @@ async function openSignIn(login: { userCode: string; verificationUri: string }) 
 
 /** A sign-in code's Copy, so it is pasted on the sign-in page rather than
  * typed: it says Copied for a moment once the clipboard has it. */
-function CopyCode({ code }: { code: string }) {
+function CopyCode({ code, flat = false }: { code: string; flat?: boolean }) {
 	const [copied, setCopied] = useState(false);
 	useEffect(() => {
 		if (!copied) return;
 		const timer = window.setTimeout(() => setCopied(false), 1500);
 		return () => window.clearTimeout(timer);
 	}, [copied]);
+	if (flat)
+		return (
+			<TextKey label="Copy sign-in code" onClick={() => void writeClipboard(code).then(() => setCopied(true))}>
+				{copied ? "Copied" : "Copy"}
+			</TextKey>
+		);
 	return (
 		<button type="button" className="control btn btn-sm gap-1.5" title="Copy code" aria-label="Copy sign-in code" onClick={() => void writeClipboard(code).then(() => setCopied(true))}>
 			{copied ? <CheckIcon /> : <CopyIcon />}
 			{copied ? "Copied" : "Copy"}
-		</button>
-	);
-}
-
-/** One provider not yet connected, as the add list offers it: its name and
- * the ways in. Pressing it begins the connection. */
-export function ProviderRow({ provider, disabled, onPick }: { provider: Provider; disabled?: boolean; onPick(): void }) {
-	return (
-		<button type="button" className="group-row group-row-choice w-full text-left" disabled={disabled} onClick={onPick}>
-			<span className="group-row-text">
-				<span className="group-row-title">{provider.name}</span>
-			</span>
-			<span className="text-sm text-ink-3">{jobsOf(provider) ?? provider.credentialKinds.map(connectionMethod).join(" or ")}</span>
-			<ChevronRightIcon className="shrink-0 text-ink-3" />
 		</button>
 	);
 }
@@ -286,11 +365,56 @@ export function jobsOf(provider: Provider): string | undefined {
 
 /** How a provider is connected, as the add list says it. */
 export function connectionMethod(kind: CredentialKind): string {
-	return kind === "oauth" ? "Sign in" : kind === "local" ? "Server URL" : "API key";
+	return kind === "oauth" ? "Sign in" : kind === "local" ? "Local server" : "API key";
 }
 
-function LocalProviderForm({ busy, onSave, onCancel }: { busy: boolean; onSave(url: string): void; onCancel(): void }) {
+function LocalProviderForm({
+	busy,
+	flat = false,
+	foot,
+	said,
+	onSave,
+	onCancel,
+}: {
+	busy: boolean;
+	flat?: boolean;
+	foot?: ConnectFoot | undefined;
+	/** What the desk said of the last try, over the foot. */
+	said?: ReactNode;
+	onSave(url: string): void;
+	onCancel(): void;
+}) {
 	const [url, setUrl] = useState("http://localhost:11434");
+	if (flat)
+		return (
+			<form
+				onSubmit={(event) => {
+					event.preventDefault();
+					if (url.trim()) onSave(url.trim());
+				}}
+			>
+				<Group title="Server">
+					<FormRow wide label="Server URL" htmlFor="ollama-url">
+						<input id="ollama-url" type="url" className="field font-mono text-sm" value={url} onChange={(event) => setUrl(event.target.value)} disabled={busy} spellCheck={false} autoComplete="off" />
+					</FormRow>
+				</Group>
+				{foot !== undefined ? (
+					<>
+						{said}
+						{foot({ label: busy ? "Connecting…" : "Connect", disabled: busy || !url.trim() }, "Start Ollama first")}
+					</>
+				) : (
+					<FormFoot note="Start Ollama first">
+						<TextKey disabled={busy} onClick={onCancel}>
+							Cancel
+						</TextKey>
+						<PrimaryButton type="submit" disabled={busy || !url.trim()}>
+							{busy ? "Connecting…" : "Connect"}
+						</PrimaryButton>
+					</FormFoot>
+				)}
+			</form>
+		);
 	return (
 		<form
 			onSubmit={(event) => {
@@ -324,7 +448,7 @@ function LocalProviderForm({ busy, onSave, onCancel }: { busy: boolean; onSave(u
 					</button>
 				</div>
 			</div>
-			<p className="group-hint">Start Ollama first. Hotline discovers the models installed on this server. Cloud models available through your Ollama sign-in work here too.</p>
+			<p className="group-hint">Start Ollama first</p>
 		</form>
 	);
 }
@@ -333,10 +457,17 @@ function LocalProviderForm({ busy, onSave, onCancel }: { busy: boolean; onSave(u
 function KeyForm({
 	provider,
 	busy,
+	flat = false,
+	foot,
+	said,
 	onSave,
 	onCancel,
 }: {
 	provider: Provider;
+	flat?: boolean;
+	foot?: ConnectFoot | undefined;
+	/** What the desk said of the last try, over the foot. */
+	said?: ReactNode;
 	busy: boolean;
 	onSave(secret: string): void;
 	onCancel(): void;
@@ -344,6 +475,46 @@ function KeyForm({
 	const [secret, setSecret] = useState("");
 	const field = useRef<HTMLInputElement>(null);
 	useEffect(() => field.current?.focus(), []);
+	if (flat)
+		return (
+			<form
+				onSubmit={(event) => {
+					event.preventDefault();
+					if (secret.trim() !== "") onSave(secret.trim());
+				}}
+			>
+				<Group title="Key" action={provider.doc !== undefined ? <TextKey onClick={() => void openLink(provider.doc ?? "")}>Get a key ↗</TextKey> : undefined}>
+					<FormRow wide label="API key" htmlFor="key-secret">
+						<input
+							ref={field}
+							id="key-secret"
+							type="password"
+							className="field font-mono text-sm"
+							placeholder="Paste API key"
+							spellCheck={false}
+							autoComplete="off"
+							value={secret}
+							onChange={(event) => setSecret(event.target.value)}
+						/>
+					</FormRow>
+				</Group>
+				{foot !== undefined ? (
+					<>
+						{said}
+						{foot({ label: busy ? "Saving…" : "Save key", disabled: busy || secret.trim() === "" }, "Kept in the keychain")}
+					</>
+				) : (
+					<FormFoot note="Kept in the keychain">
+						<TextKey disabled={busy} onClick={onCancel}>
+							Cancel
+						</TextKey>
+						<PrimaryButton type="submit" disabled={busy || secret.trim() === ""}>
+							{busy ? "Saving…" : "Save key"}
+						</PrimaryButton>
+					</FormFoot>
+				)}
+			</form>
+		);
 	return (
 		<form
 			onSubmit={(event) => {

@@ -125,6 +125,12 @@ pub enum Target {
     /// whenever it changes. The way a phone reads them, since the room stream
     /// that holds them is the desk's alone.
     Schedules(String),
+    /// One teammate's inbox, by persona id, as an `InboxView`: the whole of
+    /// it on opening and again whenever an item it holds or sent changes.
+    Inbox(String),
+    /// One teammate's living open loops, by persona id, as `OpenLoop`s: the
+    /// whole list on opening and again whenever it changes.
+    Loops(String),
 }
 
 /// One of a teammate's jobs as the schedules view shows it: what a person
@@ -183,6 +189,14 @@ pub struct ScheduleEntry {
     /// after its time, which moved the loop on to its next.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub skipped: Option<SkippedRun>,
+    /// Whom the job's last run is waiting on for a reply, by name, as a list
+    /// says it: "Waiting on Huck". Absent while it is not waiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub awaiting: Option<Vec<String>>,
+    /// The inbox item whose quiet turn made the job, when one alone woke it
+    /// (`ScheduledJob::from_item`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_item: Option<String>,
 }
 
 /// The views the core maintains. One so far.
@@ -202,6 +216,10 @@ pub enum ViewName {
 #[serde(rename_all = "camelCase")]
 #[ts(export, export_to = "contract.ts", optional_fields)]
 pub struct RosterEntry {
+    /// The teammate, with `allowedSenders: []` for the phone before 0.51
+    /// ([`crate::persona::NoSenders`]); the window reads `always`.
+    #[serde(serialize_with = "crate::persona::serve_persona")]
+    #[ts(type = "Persona & { allowedSenders?: [] }")]
     pub persona: Persona,
     /// Absent for a teammate that has never spoken.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -210,8 +228,11 @@ pub struct RosterEntry {
     /// without opening every tape.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub latest: Option<i64>,
-    /// The title of the tool still running on this tape, only while the
-    /// session is thinking. Absent, not null, when there is none.
+    /// The words beside the teammate's mark: its own from `activity`, else
+    /// the desk's plain account of the turn ("Getting started", "Thinking",
+    /// "Working on it"), and while it waits on its helpers what it said it
+    /// waits on or how many are working. Absent, not null, when it neither
+    /// works nor has a helper running.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub activity: Option<String>,
     /// A card on this tape is still waiting on the person: a permission with
@@ -230,11 +251,22 @@ pub struct RosterEntry {
     /// the same pins as the desk.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin: Option<u8>,
+    /// Where this teammate stands in the desk's own order of its team
+    /// (`teamOrder`), 0-based, absent when the desk has not placed it. A
+    /// teammate with no place is listed after those with one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<u32>,
     /// This teammate is the desk's lead. Absent when it is not, so a client
     /// that predates the role reads the row as it always did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub lead: bool,
+    /// Each sender's Always to hand this teammate work, in force now or
+    /// suspended, oldest first: what Permissions › Collaboration lists.
+    /// Absent when there is none.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<AlwaysGrant>>", optional)]
+    pub always: Vec<AlwaysGrant>,
     /// Subagents this teammate has running, oldest first, so the
     /// conversation can show them without scrolling back to their lines.
     /// Absent when there are none.
@@ -257,13 +289,6 @@ pub struct RosterEntry {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<String>>", optional)]
     pub working_calls: Vec<String>,
-    /// The threads between this teammate and another with a request being
-    /// answered now, by pair key: the rule `thread.list` reads a pair as live
-    /// by, sent again as it changes, since a pair has no agent of its own
-    /// for the roster to follow. Absent when there are none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    #[ts(as = "Option<Vec<String>>", optional)]
-    pub working_pairs: Vec<String>,
     /// How many asides this teammate has been left that no turn of its has
     /// heard yet (`aside.list` lists them). Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -272,6 +297,10 @@ pub struct RosterEntry {
     /// (`aside.seen` marks them). Absent when there are none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub asides_new: Option<u32>,
+    /// How many open items in this teammate's inbox it has not read yet
+    /// (`inbox.list` lists them). Absent when there are none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inbox: Option<u32>,
     pub session: SessionInfo,
 }
 
@@ -352,31 +381,4 @@ pub struct RunningSide {
     pub started_at: i64,
     /// A turn of the thread is running right now.
     pub working: bool,
-}
-
-/// What an import did: how many of each thing came over, what it left
-/// behind, and notes about things that came over with a caveat.
-#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "contract.ts")]
-pub struct Report {
-    pub teammates: i64,
-    pub tapes: i64,
-    pub settings: i64,
-    pub keys: i64,
-    pub threads: i64,
-    pub schedules: i64,
-    pub skipped: Vec<Skipped>,
-    pub notes: Vec<Skipped>,
-}
-
-/// One row the import wants the person to see: left behind (`skipped`)
-/// or imported with a caveat (`notes`). Same shape so the window can
-/// word the list, not the row.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export, export_to = "contract.ts")]
-pub struct Skipped {
-    pub item: String,
-    pub reason: String,
 }

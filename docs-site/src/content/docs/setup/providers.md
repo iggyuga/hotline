@@ -58,8 +58,7 @@ own login; Hotline Agent uses the connection you add here.
 | --- | --- | --- |
 | Claude Code | The `claude` CLI's own login, or `ANTHROPIC_API_KEY` | The Claude account `claude` is signed in to, or the key's Anthropic API account |
 | Codex | The `codex` CLI's own login, or `OPENAI_API_KEY` | The ChatGPT account `codex` is signed in to, or the key's OpenAI API account |
-| Cursor | `cursor-agent`'s login, your Cursor account | Your Cursor account |
-| Grok Build | `grok`'s login, your Grok account | Your Grok account |
+| Grok Build | `grok`'s login (or the older `cursor-agent`'s), your Grok Build account | Your Grok Build account |
 | Gemini CLI | `gemini`'s own sign-in | The account or key it signed in with |
 | opencode | The providers you set up in opencode | Each of those providers |
 | Muse Code | `muse`'s own login | Your Muse Code account |
@@ -103,9 +102,15 @@ provider can list its own models, **Refresh** reads them again, so a newly
 released model is usable before Hotline ships an update. **A model by ID**
 adds one the list is missing.
 
-For Ollama Local, Hotline lists whatever the server has installed. For an
+For Ollama Local, start Ollama first: Hotline lists whatever the server has
+installed, and cloud models your Ollama sign-in offers work too. With none
+installed, pull one with Ollama, then press **Refresh**. For an
 OpenAI-compatible endpoint you supply the model IDs, and Hotline lists them
 from the server when it can.
+
+**Sign out** of GitHub Copilot removes the login from Hotline but leaves
+Hotline's access on your GitHub account; **Revoke at GitHub** opens GitHub's
+applications page to end that too.
 
 GitHub Copilot lists the models your account is offered, and sends each
 model to the endpoint Copilot names for it. A sign-in that has no record of
@@ -117,7 +122,8 @@ the Copilot connection.
 
 **Settings → General → New teammates → Model** is the model a new Hotline
 Agent teammate starts on. Change any teammate's model, and its reasoning
-effort, from the picker beside its name at the head of its conversation.
+effort, from the **Agent** row at the foot of its conversation's menu (the
+key at the top right of the conversation).
 
 ## Use for
 
@@ -151,6 +157,6 @@ subscription's, or nothing.
 
 ## Teammates that bring their own login
 
-Teammates that run Claude Code, Codex, Cursor, opencode, Gemini CLI, Grok
-Build or Muse Code sign in through that tool, not through Hotline. Hotline
+Teammates that run Claude Code, Codex, Grok Build, opencode, Gemini CLI or
+Muse Code sign in through that tool, not through Hotline. Hotline
 holds no key for them. See [Teammates and drivers](/docs/setup/teammates/).

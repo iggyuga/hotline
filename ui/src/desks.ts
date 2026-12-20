@@ -97,6 +97,9 @@ export function wireFor(deskId: string): Wire {
 		const desk = desks.find((candidate) => candidate.id === deskId);
 		if (desk === undefined) throw new Error(`No desk ${deskId} in this window.`);
 		one = new Wire({ origin: desk.origin, token: desk.token });
+		// A desk that no longer pairs with this computer refuses every dial: its connection
+		// is made closed, so nothing dials it every few seconds (security review L3).
+		if (desk.state === "revoked") one.close();
 		wires.set(deskId, one);
 	}
 	return one;
@@ -145,7 +148,8 @@ export function replaceDesks(next: Desk[]) {
 	for (const [id, one] of wires) {
 		const now = next.find((desk) => desk.id === id);
 		const before = desks.find((desk) => desk.id === id);
-		if (now === undefined || before === undefined || now.origin !== before.origin || now.token !== before.token) {
+		const unpaired = (now?.state === "revoked") !== (before?.state === "revoked");
+		if (now === undefined || before === undefined || now.origin !== before.origin || now.token !== before.token || unpaired) {
 			one.close();
 			wires.delete(id);
 		}
@@ -166,30 +170,26 @@ export function replaceDesks(next: Desk[]) {
 	changed();
 }
 
-/** The desk the rail is narrowed to, kept by this window; none is every desk. */
+/** Where an earlier build kept the one computer the rail was narrowed to. */
 const FILTER_KEY = "hotline.rail.desk";
-let filter: string | null = (() => {
-	try {
-		return typeof localStorage === "undefined" ? null : localStorage.getItem(FILTER_KEY);
-	} catch {
-		return null;
-	}
-})();
 
-export function setDeskFilter(deskId: string | null) {
-	filter = deskId;
+/** Kept for callers of the old filter: it only forgets what an earlier build stored. */
+export function setDeskFilter(_deskId: string | null) {
 	try {
-		if (deskId === null) localStorage.removeItem(FILTER_KEY);
-		else localStorage.setItem(FILTER_KEY, deskId);
+		localStorage.removeItem(FILTER_KEY);
 	} catch {
-		// Private mode: the rail is narrowed for this session only.
+		// Private mode: nothing was kept.
 	}
 	changed();
 }
 
-/** The desk the rail shows, or null for all of them. A desk that has left the list narrows nothing. */
+/**
+ * The rail is one list of every computer's teammates, as the phone's is
+ * (owner, 2026-12-01): nothing narrows it to one computer any more, so the
+ * filter is always none. A choice kept by an earlier build is ignored.
+ */
 export function deskFilter(): string | null {
-	return filter !== null && desks.some((desk) => desk.id === filter) ? filter : null;
+	return null;
 }
 
 export function useDeskFilter(): string | null {

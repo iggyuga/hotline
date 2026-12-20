@@ -1,5 +1,9 @@
 import type {
 	Aside,
+	AvatarPreview,
+	BackupMade,
+	BackupStatus,
+	BackupSummary,
 	BackendChoice,
 	BrowserSnapshot,
 	BrowserView,
@@ -26,16 +30,19 @@ import type {
 	CapabilityOptions,
 	ImagesStatus,
 	InboundSource,
+	InboxItemDetail,
+	InboxView,
 	LinkPreview,
 	LoginPrompt,
 	LoginStatus,
+	OpenLoop,
 	PasskeyRegistration,
 	PeerThreadSummary,
 	PairedRelay,
 	ProcessOutput,
 	Persona,
+	PersonaSaved,
 	Provider,
-	Report,
 	RemoteDevice,
 	RemoteStatus,
 	SealedPairing,
@@ -43,6 +50,7 @@ import type {
 	RuntimeReport,
 	ScheduledJob,
 	SessionInfo,
+	SecretService,
 	SharedSecret,
 	SideThreadSummary,
 	SkillEntry,
@@ -113,6 +121,8 @@ type Results = {
 	"voice.utterance": null;
 	"voice.text": null;
 	"voice.audio": null;
+	"voice.listen": null;
+	"voice.partial": null;
 	"voice.front_audio": null;
 	"voice.front_barge": null;
 	"voice.interrupt": null;
@@ -140,18 +150,34 @@ type Results = {
 	"desks.link": DeskLink;
 	"desks.link_accept": { deskId: string; name: string };
 	"desks.unlink": null;
+	"desks.take_messages": null;
+	/** The person's answer to a linked desk's ask to turn this desk's side on. */
+	"desks.answer_comms": null;
+	/** The link renamed here, as `desks.links` lists it. */
+	"desks.rename": DeskLink;
 	/** Only a linked desk's channel sends these; the window never does. */
 	"federation.roster": null;
 	"federation.deliver": null;
 	"federation.unlink": null;
+	"federation.ask_comms": null;
     "agent.auth.start": { id: string };
     "agent.auth.poll": { state: "running" | "succeeded" | "failed"; output: string; error?: string };
     "agent.auth.input": null;
     "agent.auth.cancel": null;
+	/** An agent signed in from its row in the switcher, no teammate on it; the desk's own seat only. */
+	"backend.auth.start": { id: string };
+	/** `method` once chosen: the agent's own login in the browser, or in the private terminal. */
+	"backend.auth.poll": { state: "running" | "succeeded" | "failed"; output: string; error?: string; method?: "agent" | "terminal" | "api-key" };
+	"backend.auth.input": null;
+	"backend.auth.cancel": null;
 	"persona.create": Persona;
-	"persona.update": Persona;
+	/** The record as written, and who now hands it work further unasked when the change grew its access. */
+	"persona.update": PersonaSaved;
 	"persona.delete": null;
+	"collaboration.revoke": null;
 	"persona.pin": string[];
+	/** The desk's order of its team, as it now stands. */
+	"persona.arrange": string[];
 	/** The desk's lead id, or null when it has none. */
 	"persona.lead": string | null;
 	"settings.update": Record<string, unknown>;
@@ -219,6 +245,8 @@ type Results = {
 	"session.set_config": SessionInfo;
 	"session.answer_permission": null;
 	"teammates.exchange_resume": null;
+	"teammate.quiet_resume": null;
+	"teammate.quiet_stop": null;
 	"teammates.exchange_stop": null;
 	"human.answer": null;
 	"search.thread": ThreadSearchResult;
@@ -238,6 +266,8 @@ type Results = {
 	"look.drawing_clear": null;
 	/** One part of a mood's clip or the drawing, by the hash on the teammate's look. */
 	"look.clip_read": FileChunk;
+	/** The face a teammate made with this seed is given, drawn by the desk. */
+	"avatar.preview": AvatarPreview;
 	"files.browse": {
 		path: string;
 		parent: string | null;
@@ -252,7 +282,10 @@ type Results = {
 	"chapter.list": ChapterSummary[];
 	"chapter.start_fresh": ChapterSummary;
 	"chapter.resume": ChapterSummary;
-	"room.import": Report;
+	"backup.create": BackupMade;
+	"backup.inspect": BackupSummary;
+	"backup.status": BackupStatus;
+	"backup.release": BackupStatus;
 	"teammate.tools": TeammateToolLedger | null;
 	"schedule.create": ScheduledJob;
 	"schedule.list": ScheduledJob[];
@@ -290,7 +323,15 @@ type Results = {
 	"aside.list": Aside[];
 	/** The person has seen them: the row's `asidesNew` goes. */
 	"aside.seen": null;
-	/** The colleague has its nudge, and its one answer is on its way. */
+	/** A teammate's inbox: open, closed, what it sent, and its unread count. */
+	"inbox.list": InboxView;
+	/** One item with its receipts, and the items that answer it. */
+	"inbox.item": InboxItemDetail;
+	/** One teammate's living open loops in display order. */
+	"loops.list": OpenLoop[];
+	/** Dismisses one open loop, returning its archived record. */
+	"loops.dismiss": OpenLoop;
+	/** The colleague has an item in its inbox, and its answer is heard in the thread. */
 	"thread.loop_in": null;
 	/** The desk's inbound sources, oldest first. */
 	"inbound.list": InboundSource[];
@@ -317,6 +358,7 @@ type Results = {
 	"computer.remove": null;
 	"computer.update": null;
 	"computer.restart": null;
+	"computer.migration.answer": null;
 	/** The person's cookies shared with a teammate, a row a site. */
 	"computer.cookies.lends": CookieLend[];
 	/** The sites the switched-on sources are signed into; names only. */
@@ -341,6 +383,9 @@ type Results = {
 	"secrets.use.set": SharedSecret;
 	"secrets.use.answer": null;
 	"secrets.set": SharedSecret;
+	"secrets.used_with.set": SharedSecret;
+	/** The services a key can be used with, and the prefixes that suggest each. */
+	"secrets.services": SecretService[];
 	"secrets.login.set": SharedSecret;
 	"secrets.delete": null;
 	/** Where the making of a teammate's passkey stands. */
@@ -364,10 +409,13 @@ export type Commands = {
  * was never written down — a streaming delta — and `removed` is a tombstone.
  */
 export type Handlers<Item, Ephemeral = never> = {
+	/** The whole of what is watched: a list, or for a view sent whole (`{"inbox": id}`) the one object, as it came. */
 	snapshot(items: Item[]): void;
 	event(item: Item): void;
 	ephemeral?(frame: Ephemeral): void;
 	removed?(id: string): void;
+	/** The desk would not open it, and why; it is asked for again when the connection next opens. */
+	refused?(reason: string): void;
 };
 
 // ---------------------------------------------------------------------------
@@ -420,6 +468,12 @@ function restoreRosterCatalogs(sub: Live, item: unknown): unknown {
 /** What this window reads beyond what every desk sends: see `client.hello` in docs/wire.md. */
 const THREADS2 = "threads2";
 
+/** A core from before `client.hello` refuses it as a command it cannot read (`wire/commands.rs`). */
+const TOO_OLD = /unknown (variant|command) `?client\.hello/;
+
+/** How long to wait before asking a core that said it is too old again: as long as a desk's slow redial (`remote/backoff.rs`). */
+const OUTDATED_RETRY_MS = 5 * 60_000;
+
 /** How long to wait before dialling again, growing with each failure. */
 const BACKOFF_MS = [250, 500, 1_000, 2_000, 4_000, 8_000];
 
@@ -456,6 +510,8 @@ export class Wire {
 	 * none, and neither does an older server: null is "not said".
 	 */
 	private said: string[] | null = null;
+	/** The version the same hello names, for its owner only: null where none was said (the local Door, an older server). */
+	private told: string | null = null;
 	/**
 	 * What the desk's answer to this socket's `client.hello` said this seat
 	 * may do (`browserDrive`, `browserVisitAnyway`). A seat is the socket's,
@@ -475,38 +531,56 @@ export class Wire {
 		this.socket = socket;
 
 		socket.onopen = () => {
-			this.failures = 0;
 			this.said = null;
+			this.told = null;
 			this.granted = [];
 			// The window reads `threads2`: links and one delta for every kind
 			// of thread. The core reads the declaration as each frame is made,
 			// so it is made, and answered, before anything subscribes.
 			const ready = () => {
 				if (this.socket !== socket) return;
+				// A socket counts as a connection once the desk has answered its hello. Opening is
+				// not enough: the shell's bridge to a remote desk always opens, and a window that
+				// started over at the first wait each time it did dialled a desk that was gone a few
+				// times a second (owner, 2026-12-08).
+				this.failures = 0;
 				this.outdated = false;
-				this.setState("open");
 				// A subscription belongs to the window, not to the socket that
 				// happened to carry it: everything still on screen is asked for
-				// again, and each one answers with a fresh snapshot.
+				// again, and each one answers with a fresh snapshot. Asked for
+				// before the state says open, so a watcher that subscribes on
+				// hearing "open" is sent once, by subscribe, and not again here:
+				// the desk refuses a second ask under an id it has open
+				// (task-581).
 				for (const [id, sub] of this.live) this.send({ id, sub: sub.target });
+				this.setState("open");
 			};
-			// A core that rejects the hello, or does not list `threads2` in its
-			// answer, cannot send what the window reads: the connection is not
-			// opened to replay subscriptions it would answer with empty views.
-			const refused = () => {
+			// A core that answers the hello without `threads2`, or cannot read the
+			// hello at all, cannot send what the window reads: the connection is
+			// not opened to replay subscriptions it would answer with empty views,
+			// and the window says it needs a newer core. Only a core's own answer
+			// says that. A hello that failed for any other reason (the socket
+			// dropped, the shell's bridge saying a remote desk is unreachable) is
+			// a connection that did not come up, and is dialled again: read as
+			// "outdated", it put "needs a newer Hotline" under the rail of a
+			// window newer than everything it talked to (owner, 2026-12-08).
+			const refused = (outdated: boolean) => {
 				if (this.socket !== socket) return;
-				this.outdated = true;
+				this.outdated = outdated;
 				socket.close();
 			};
-			this.command("client.hello", { capabilities: [THREADS2, "rosterOptions"] }).then((hello) => {
-				if (!hello?.capabilities?.includes(THREADS2)) {
-					refused();
-					return;
-				}
-				// Kept before the state says open, so whoever hears "open" reads them.
-				if (this.socket === socket) this.granted = hello.capabilities;
-				ready();
-			}, refused);
+			this.command("client.hello", { capabilities: [THREADS2, "rosterOptions"] }).then(
+				(hello) => {
+					if (!hello?.capabilities?.includes(THREADS2)) {
+						refused(true);
+						return;
+					}
+					// Kept before the state says open, so whoever hears "open" reads them.
+					if (this.socket === socket) this.granted = hello.capabilities;
+					ready();
+				},
+				(error: unknown) => refused(error instanceof Error && TOO_OLD.test(error.message)),
+			);
 		};
 		socket.onmessage = (message) => this.receive(message.data);
 		socket.onclose = () => this.drop();
@@ -516,6 +590,11 @@ export class Wire {
 	/** What the desk's hello on this socket said it runs, or null when it said nothing. */
 	serves(): string[] | null {
 		return this.said;
+	}
+
+	/** The Hotline version the desk's hello on this socket named, or null when it named none. */
+	deskVersion(): string | null {
+		return this.told;
 	}
 
 	/**
@@ -557,6 +636,11 @@ export class Wire {
 	 * must wait for `open` — see watchWhenOpen in tape.ts — because a
 	 * subscribe that lands in `live` and is then cleaned up before onopen
 	 * is never asked for again.
+	 *
+	 * It is sent only once the connection is open, that is once the core has
+	 * taken the window's hello; before then it waits in `live` for the
+	 * connection's opening to ask for it, so no socket is asked for one id
+	 * twice.
 	 */
 	subscribe<Item, Ephemeral = never>(
 		target: Target,
@@ -567,7 +651,7 @@ export class Wire {
 			target, handlers: handlers as Handlers<unknown, unknown>,
 			rosterCatalogs: typeof target === "object" && "view" in target && target.view === "roster" ? new Map() : undefined,
 		});
-		this.send({ id, sub: target });
+		if (this.state === "open") this.send({ id, sub: target });
 		return () => {
 			if (!this.live.delete(id)) return;
 			this.send({ id: this.nextId++, unsub: id });
@@ -607,6 +691,8 @@ export class Wire {
 		if (frame["type"] === "hello") {
 			const serves = frame["serves"];
 			this.said = Array.isArray(serves) ? serves.filter((one): one is string => typeof one === "string") : null;
+			const version = frame["version"];
+			this.told = typeof version === "string" && version !== "" ? version : null;
 			return;
 		}
 
@@ -614,9 +700,10 @@ export class Wire {
 			const sub = this.live.get(frame["sub"]);
 			if (!sub) return;
 			if ("snapshot" in frame) {
-				const items = frame["snapshot"] as unknown[];
+				const items = frame["snapshot"];
 				sub.rosterCatalogs?.clear();
-				sub.handlers.snapshot(items.map((item) => restoreRosterCatalogs(sub, item)));
+				// A view sent whole (an inbox) is one object, not a list: it is handed on as it came.
+				sub.handlers.snapshot(Array.isArray(items) ? items.map((item) => restoreRosterCatalogs(sub, item)) : (items as unknown[]));
 			} else if ("event" in frame) sub.handlers.event(restoreRosterCatalogs(sub, frame["event"]));
 			else if ("ephemeral" in frame) sub.handlers.ephemeral?.(frame["ephemeral"]);
 			else if ("removed" in frame) {
@@ -632,9 +719,13 @@ export class Wire {
 			// A subscription's ack shares the command reply's shape and its id.
 			// Nothing awaits the yes; the no would otherwise leave an empty
 			// screen with no account of why.
+			// The refused one stays in `live`, so the connection's next opening
+			// asks for it again; until then its reader is told it is not live.
 			const sub = this.live.get(frame["id"]);
 			if (sub && frame["ok"] === false) {
-				console.error(`Hotline refused to watch ${JSON.stringify(sub.target)}: ${String(frame["error"])}`);
+				const reason = String(frame["error"] ?? "The desk refused it.");
+				console.error(`Hotline refused to watch ${JSON.stringify(sub.target)}: ${reason}`);
+				sub.handlers.refused?.(reason);
 			}
 			return;
 		}
@@ -656,7 +747,9 @@ export class Wire {
 		}
 		this.pending.clear();
 		if (this.closed || this.retry !== null) return;
-		const wait = BACKOFF_MS[Math.min(this.failures, BACKOFF_MS.length - 1)] ?? 8_000;
+		// A core that said it is too old for this window stays so until it is updated: it is
+		// asked again every few minutes, not every few seconds (security review L3).
+		const wait = this.outdated ? OUTDATED_RETRY_MS : (BACKOFF_MS[Math.min(this.failures, BACKOFF_MS.length - 1)] ?? 8_000);
 		this.failures++;
 		this.retry = setTimeout(() => {
 			this.retry = null;

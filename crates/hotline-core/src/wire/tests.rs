@@ -65,9 +65,11 @@ fn idle(persona_id: &str) -> SessionInfo {
         },
         error: None,
         awaiting_subagents: false,
+        quiet_inbox: false,
         processes: Vec::new(),
         plan_usage: None,
         browser: None,
+        agent_switch: None,
     }
 }
 
@@ -95,6 +97,8 @@ struct Quiet {
     /// a provider slow to say what it can do.
     slow_read: Option<tokio_util::sync::CancellationToken>,
     auth_owner: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    /// The socket token an agent's sign-in from the switcher was started under.
+    backend_auth_owner: Mutex<Option<tokio_util::sync::CancellationToken>>,
     infos: broadcast::Sender<SessionInfo>,
     deltas: broadcast::Sender<StreamDelta>,
     states: Mutex<HashMap<String, SessionInfo>>,
@@ -112,6 +116,10 @@ struct Quiet {
     session_efforts: Mutex<HashMap<String, crate::contract::SessionConfig>>,
     /// Each `set_model` and `set_config` a live session was sent, in order.
     calls: Mutex<Vec<String>>,
+    /// The mode each live session's process was started in, by teammate.
+    launched: Mutex<HashMap<String, String>>,
+    /// Each switch of agent begun: the agent, and whether it waits for a turn.
+    switches: Mutex<Vec<(String, bool)>>,
 }
 
 impl Quiet {
@@ -121,11 +129,13 @@ impl Quiet {
             pending_login: None,
             slow_read: None,
             auth_owner: Mutex::new(None),
+            backend_auth_owner: Mutex::new(None),
             infos: broadcast::channel(16).0,
             deltas: broadcast::channel(16).0,
             states: Mutex::new(HashMap::new()),
             info_reads: Mutex::new(Vec::new()),
             reattaches: Mutex::new(Vec::new()),
+            switches: Mutex::new(Vec::new()),
             invalidations: Mutex::new(Vec::new()),
             computer_changes: Mutex::new(Vec::new()),
             thread_cards: Mutex::default(),
@@ -133,6 +143,7 @@ impl Quiet {
             offers: Mutex::default(),
             session_efforts: Mutex::default(),
             calls: Mutex::default(),
+            launched: Mutex::default(),
         }
     }
 
@@ -168,6 +179,24 @@ impl Quiet {
         let _ = self.infos.send(info);
     }
 
+    fn launch_in(&self, persona_id: &str, mode: Option<&str>) {
+        let mut launched = self
+            .launched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match mode {
+            Some(mode) => launched.insert(persona_id.to_string(), mode.to_string()),
+            None => launched.remove(persona_id),
+        };
+    }
+
+    fn switches(&self) -> Vec<(String, bool)> {
+        self.switches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     fn reattached(&self) -> Vec<String> {
         self.reattaches
             .lock()
@@ -191,6 +220,7 @@ impl Agents for NoAgents {
         &self,
         _persona: &Persona,
         _preamble: String,
+        _standing: String,
         _said: Vec<crate::driver::rig::Said>,
         _tools: TeammateTools,
         _extra_mcp: Vec<crate::mcp::McpServer>,
@@ -218,10 +248,6 @@ impl ProviderKeys for NoKeys {
 
 #[async_trait]
 impl RoomHandle for CoreHandle {
-    fn working_pairs(&self, persona_id: &str) -> Vec<String> {
-        self.room.working_pairs(persona_id)
-    }
-
     fn harness_updates(&self) -> crate::contract::HarnessUpdates {
         self.room.harness_updates()
     }
@@ -244,6 +270,13 @@ impl RoomHandle for CoreHandle {
         self.room.answer_credential(answer).await
     }
 
+    async fn secrets_capture_answer_from_companion(
+        &self,
+        answer: crate::contract::CredentialAnswer,
+    ) -> Result<(), String> {
+        self.room.answer_credential_from_companion(answer).await
+    }
+
     fn threads_waiting(&self, persona_id: &str) -> bool {
         self.room.threads_waiting(persona_id)
     }
@@ -258,6 +291,14 @@ impl RoomHandle for CoreHandle {
 
     fn asides_seen(&self, persona_id: &str) -> Result<(), String> {
         self.room.mark_asides_seen(persona_id)
+    }
+
+    fn loops_dismiss(
+        &self,
+        persona_id: &str,
+        id: &str,
+    ) -> Result<crate::contract::OpenLoop, String> {
+        self.room.dismiss_loop(persona_id, id)
     }
 
     fn policy_update_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
@@ -284,8 +325,45 @@ impl RoomHandle for CoreHandle {
         self.room.reattach(persona_id).await
     }
 
+    async fn reattach_soon(&self, persona_id: &str) -> Result<(), String> {
+        self.room.reattach_soon(persona_id).await
+    }
+
     async fn reattach_all(&self) -> Result<(), String> {
         self.room.reattach_all().await
+    }
+
+    fn agent_switch_begin(
+        &self,
+        persona_id: &str,
+        previous: &crate::contract::Persona,
+        backend_id: &str,
+        waiting: bool,
+    ) -> u64 {
+        self.room
+            .agent_switch_begin(persona_id, previous, backend_id, waiting)
+    }
+
+    async fn agent_switch(&self, persona_id: &str, token: u64) -> Result<(), String> {
+        self.room.agent_switch_soon(persona_id, token).await
+    }
+
+    fn agent_switch_refused(&self, persona_id: &str, backend_id: &str, kind: &str, said: &str) {
+        self.room
+            .agent_switch_refused(persona_id, backend_id, kind, said);
+    }
+
+    async fn computer_taken_away(&self, persona_id: &str, remake: bool) -> Result<(), String> {
+        let taken = if remake {
+            crate::computer::Taken::Remove
+        } else {
+            crate::computer::Taken::Stop
+        };
+        self.room.computer_taken_away(persona_id, taken).await
+    }
+
+    fn computer_still_up(&self, persona_id: &str) -> Result<(), String> {
+        self.room.computer_still_up(persona_id)
     }
 
     /// The room keeps no vault, so there is nothing to forget: the sign-out
@@ -333,7 +411,7 @@ impl RoomHandle for CoreHandle {
     }
 
     fn models_efforts(&self, model_id: &str) -> crate::contract::EffortChoices {
-        crate::models::effort_choices_with_default(model_id)
+        crate::models::effort_choices_with_default(crate::models::efforts(model_id))
     }
 
     async fn answer_permission(
@@ -365,6 +443,10 @@ impl RoomHandle for CoreHandle {
         self.room.resume_exchange(a, b)
     }
 
+    fn answer_quiet_pause(&self, persona_id: &str, keep_going: bool) -> Result<(), String> {
+        self.room.answer_quiet_pause(persona_id, keep_going)
+    }
+
     async fn start_fresh_chapter(
         &self,
         persona_id: &str,
@@ -393,7 +475,7 @@ impl RoomHandle for CoreHandle {
         self.room.subscribe_deltas()
     }
 
-    fn credential_create(
+    async fn credential_create(
         &self,
         _provider_id: &str,
         _label: &str,
@@ -442,10 +524,6 @@ impl RoomHandle for CoreHandle {
         _provider_id: &str,
     ) -> Result<Vec<crate::contract::CatalogModel>, String> {
         Err("catalogues are unavailable in this wire test".to_string())
-    }
-
-    fn import(&self, _from: &std::path::Path) -> Result<crate::contract::Report, String> {
-        Err("import is unavailable in this wire test".to_string())
     }
 
     fn teammate_tools(&self, persona_id: &str) -> Option<crate::contract::TeammateToolLedger> {
@@ -539,6 +617,34 @@ impl RoomHandle for CoreHandle {
 
 #[async_trait::async_trait]
 impl RoomHandle for Quiet {
+    fn agent_switch_begin(
+        &self,
+        _persona_id: &str,
+        _previous: &crate::contract::Persona,
+        backend_id: &str,
+        waiting: bool,
+    ) -> u64 {
+        let mut switches = self
+            .switches
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        switches.push((backend_id.to_string(), waiting));
+        switches.len() as u64
+    }
+
+    /// The room lands a waiting switch when the turn ends
+    /// (`session::tests::switching`); this double only says it was handed one.
+    async fn agent_switch(&self, persona_id: &str, token: u64) -> Result<(), String> {
+        let waiting = self
+            .switches()
+            .get(token as usize - 1)
+            .is_some_and(|(_, waiting)| *waiting);
+        if waiting {
+            return Ok(());
+        }
+        self.reattach_soon(persona_id).await
+    }
+
     fn backend_offer(&self, backend_id: &str) -> Option<crate::contract::BackendOffer> {
         self.offers
             .lock()
@@ -604,6 +710,7 @@ impl RoomHandle for Quiet {
             state: "running",
             output: "ephemeral fixture output".into(),
             error: None,
+            method: None,
         })
     }
     fn agent_auth_input(&self, persona_id: &str, id: &str, input: &str) -> Result<(), String> {
@@ -615,6 +722,46 @@ impl RoomHandle for Quiet {
     }
     fn agent_auth_cancel(&self, persona_id: &str, id: &str) -> Result<(), String> {
         assert_eq!((persona_id, id), ("ada", "fixture-attempt"));
+        Ok(())
+    }
+
+    fn backend_auth_start(
+        &self,
+        backend_id: &str,
+        size: (Option<u16>, Option<u16>),
+        owner: tokio_util::sync::CancellationToken,
+    ) -> Result<String, String> {
+        assert_eq!(backend_id, "codex-acp");
+        assert_eq!(
+            size,
+            (Some(64), Some(24)),
+            "the window's size reaches the desk"
+        );
+        *self.backend_auth_owner.lock().unwrap() = Some(owner);
+        Ok("fixture-sign-in".into())
+    }
+    fn backend_auth_poll(
+        &self,
+        backend_id: &str,
+        id: &str,
+    ) -> Result<crate::wire::AuthStatus, String> {
+        assert_eq!((backend_id, id), ("codex-acp", "fixture-sign-in"));
+        Ok(crate::wire::AuthStatus {
+            state: "running",
+            output: "ephemeral login output".into(),
+            error: None,
+            method: Some("terminal"),
+        })
+    }
+    fn backend_auth_input(&self, backend_id: &str, id: &str, input: &str) -> Result<(), String> {
+        assert_eq!(
+            (backend_id, id, input),
+            ("codex-acp", "fixture-sign-in", "fixture input")
+        );
+        Ok(())
+    }
+    fn backend_auth_cancel(&self, backend_id: &str, id: &str) -> Result<(), String> {
+        assert_eq!((backend_id, id), ("codex-acp", "fixture-sign-in"));
         Ok(())
     }
 
@@ -756,7 +903,7 @@ impl RoomHandle for Quiet {
     }
 
     fn models_efforts(&self, model_id: &str) -> crate::contract::EffortChoices {
-        crate::models::effort_choices_with_default(model_id)
+        crate::models::effort_choices_with_default(crate::models::efforts(model_id))
     }
 
     async fn answer_permission(
@@ -786,6 +933,18 @@ impl RoomHandle for Quiet {
         Ok(())
     }
 
+    fn answer_quiet_pause(&self, _persona_id: &str, _keep_going: bool) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn launched_mode(&self, persona_id: &str) -> Option<String> {
+        self.launched
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(persona_id)
+            .cloned()
+    }
+
     fn info(&self, persona_id: &str) -> SessionInfo {
         self.info_reads.lock().unwrap().push(persona_id.to_string());
         self.states
@@ -804,7 +963,7 @@ impl RoomHandle for Quiet {
         self.deltas.subscribe()
     }
 
-    fn credential_create(
+    async fn credential_create(
         &self,
         provider_id: &str,
         label: &str,
@@ -861,14 +1020,18 @@ impl RoomHandle for Quiet {
                 unavailable: None,
                 models: None,
                 sign_in: None,
+                checking: None,
+                link: None,
             },
             crate::contract::BackendChoice {
-                id: "cursor".to_string(),
-                name: "Cursor".to_string(),
+                id: "grok-build".to_string(),
+                name: "Grok Build".to_string(),
                 description: "An external harness.".to_string(),
                 unavailable: Some("Not signed in.".to_string()),
                 models: None,
                 sign_in: None,
+                checking: None,
+                link: None,
             },
             crate::contract::BackendChoice {
                 id: "codex".to_string(),
@@ -877,6 +1040,8 @@ impl RoomHandle for Quiet {
                 unavailable: None,
                 models: None,
                 sign_in: None,
+                checking: None,
+                link: None,
             },
         ]
     }
@@ -903,6 +1068,7 @@ impl RoomHandle for Quiet {
                 efforts: None,
                 default_effort: None,
                 fast: None,
+                speeds: None,
             },
             ConfigChoice {
                 id: "openai/gpt".to_string(),
@@ -913,6 +1079,7 @@ impl RoomHandle for Quiet {
                 efforts: None,
                 default_effort: None,
                 fast: None,
+                speeds: None,
             },
         ]
     }
@@ -931,10 +1098,6 @@ impl RoomHandle for Quiet {
             &HashMap::new(),
             None,
         ))
-    }
-
-    fn import(&self, _from: &std::path::Path) -> Result<crate::contract::Report, String> {
-        Ok(crate::contract::Report::default())
     }
 
     fn teammate_tools(&self, _persona_id: &str) -> Option<crate::contract::TeammateToolLedger> {
@@ -983,7 +1146,7 @@ impl RoomHandle for Quiet {
         if let Some(message) = crate::models::login_refusal(provider_id) {
             return Err(message);
         }
-        let name = crate::models::catalog()
+        let name = crate::models::bundled()
             .providers
             .get(provider_id)
             .map_or(provider_id, |entry| entry.name.as_str());
@@ -1036,6 +1199,9 @@ impl RoomHandle for Quiet {
             available: None,
             update_failed: None,
             limits_changed: false,
+            protection: None,
+            readable: Vec::new(),
+            migration: None,
         })
     }
 
@@ -1189,6 +1355,22 @@ async fn hello_threads2(socket: &mut Socket, id: i64) -> Value {
     answered(socket, id).await
 }
 
+/// The owner seat's answer to one command on a real room, through the same
+/// frame reader and seat gate as the sockets: for a session test driving a
+/// real computer that needs the wire's own change path.
+#[cfg(target_os = "macos")]
+pub(crate) async fn owner_answer(room: &Arc<Room>, cmd: &str, params: Value) -> Value {
+    let handle: Arc<dyn RoomHandle> = Arc::new(CoreHandle { room: room.clone() });
+    remote_control_answer(
+        Seat::Owner,
+        &handle,
+        room.log(),
+        &Parts::default(),
+        json!({ "id": 1, "cmd": cmd, "params": params }),
+    )
+    .await
+}
+
 /// Exercise the same frame reader and seat gate as both socket transports.
 async fn remote_control_answer(
     seat: Seat,
@@ -1202,6 +1384,7 @@ async fn remote_control_answer(
         call_owner: "desk".into(),
         pairing_cancel: tokio_util::sync::CancellationToken::new(),
         auth_attempts: Arc::default(),
+        backend_auth: Arc::default(),
         pairing: Arc::default(),
         uploads: Arc::default(),
         threads2: Arc::default(),
@@ -1269,9 +1452,12 @@ async fn a_slow_read_answers_after_the_writes_behind_it_which_keep_their_order()
 
 mod asides;
 mod asks;
+mod backups;
 mod browser_drive;
 mod capabilities;
 mod capture;
+#[cfg(unix)]
+mod computer_off;
 mod consent;
 #[cfg(unix)]
 mod cookie_asks;
@@ -1293,6 +1479,7 @@ mod seats;
 mod secret_uses;
 mod settings;
 mod threads;
+mod update_restarts;
 mod windows;
 
 fn snapshot_for_seat(log: &Log, stream: &StreamId, seat: Seat, threads2: bool) -> Vec<Value> {

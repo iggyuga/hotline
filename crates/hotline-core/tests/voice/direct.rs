@@ -55,6 +55,22 @@ async fn turn_by_turn_speaks_its_own_untagged_opening() {
     .await;
 }
 
+/// A line of a reply left out as not speech, a key a program wrote, is in
+/// the chat, and the call points to it there as it does for code.
+#[tokio::test]
+async fn turn_by_turn_points_to_a_line_it_left_unsaid() {
+    const KEYED: &str = "The reminder is set for four.\noutcome: type: done";
+    direct_call_uses_its_thread(
+        true,
+        KEYED,
+        "The reminder is set for four. You can review the result in our chat.",
+        KEYED,
+        Some("The reminder is set for four. You can review the result in our chat."),
+        "untagged",
+    )
+    .await;
+}
+
 /// Turn by turn uses the thread agent, gives it the speech contract and keeps
 /// both versions in that thread. Speech and text input share this path, and
 /// the turn is metered as the teammate's Chat work.
@@ -138,9 +154,9 @@ async fn direct_call_uses_its_thread(
     send(&mut socket, json!({"id":2,"sub":{"call":call}})).await;
     frame_where(&mut socket, |f| f["snapshot"].is_array()).await;
     let input = if device_text {
-        json!({"id":3,"cmd":"voice.text","params":{"callId":call,"seq":1,"text":"ask Mack to check the failing PR"}})
+        json!({"id":3,"cmd":"voice.text","params":{"callId":call,"seq":1,"text":"ask Mack to check the failing PR","silenceMs":550}})
     } else {
-        json!({"id":3,"cmd":"voice.utterance","params":{"callId":call,"seq":1,"mimeType":"audio/wav","data":STANDARD.encode(wav()),"durationMs":2390}})
+        json!({"id":3,"cmd":"voice.utterance","params":{"callId":call,"seq":1,"mimeType":"audio/wav","data":STANDARD.encode(wav()),"durationMs":2390,"silenceMs":1200}})
     };
     send(&mut socket, input.clone()).await;
     let heard = frame_where(&mut socket, |f| f["event"]["type"] == "heard").await;
@@ -202,10 +218,8 @@ async fn direct_call_uses_its_thread(
     assert!(asked.contains(&words), "{asked}");
     assert!(asked.contains("Make that result stand alone."), "{asked}");
 
-    assert!(
-        asked.contains("1 turns in; last pointer turn: None"),
-        "{asked}"
-    );
+    assert!(!asked.contains("turns in"), "{asked}");
+    assert!(asked.contains("Do not point at the chat"), "{asked}");
     if hotline_core::voice::spoken::carries_more(written) {
         common::until("the core posts the written result", || {
             log.load(&hotline_core::log::StreamId::Tape(persona.clone()))

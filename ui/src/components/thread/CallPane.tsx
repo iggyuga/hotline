@@ -1,33 +1,34 @@
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 import type { ThreadId, ThreadSummary, TranscriptEvent } from "../../generated/contract";
 import { glance } from "../../glance";
-import { ArrowLeftIcon, ChevronDownIcon, ChevronRightIcon } from "../../icons";
+import { ChevronDownIcon, ChevronRightIcon } from "../../icons";
 import { powersOf } from "../../dock";
 import { useRoomRead } from "../../roomReads";
 import type { Block, Step } from "../../scheduledRuns";
 import { type Streaming, useThread } from "../../tape";
-import { startedWords, threadFamily } from "../../threadKinds";
+import { clockWords, threadFamily } from "../../threadKinds";
 import { heardOnce, toBlocks, withStreaming } from "../../transcriptFolds";
-import { Band } from "../../ui/Band";
-import { PaneClose } from "../../ui/PaneClose";
 import { liveName } from "../../useFor";
 import { startCall, useCall, useCallSnapshot } from "../../voice/call";
 import { wire } from "../../wire";
+import { ErrorCard } from "../ErrorCard";
 import { Markdown } from "../Markdown";
 import { SentFiles } from "../SentFile";
 import type { ThreadRef } from "../Transcript";
 import { TrailSteps, useHot } from "../transcript/Trail";
-import { BandKind, LiveStream, PaneHead } from "./Pane";
+import { ThreadBand, LiveStream, PaneHead } from "./Pane";
 import { ThreadComposer } from "./ThreadComposer";
+import { Mark, SectionRule, StateLine } from "./Spine";
 
 /*
  * A call's pane (docs/design/thread-panes.html, tab Call): a thread the
- * person is in, so it stays a conversation, read as a transcript. Each line
- * is labelled by who said it, You or the teammate, in a column of its own,
- * and the work the teammate went off to do between two lines is folded
- * where it fell, one line saying what it checked and how many steps, that
- * opens to them. The band says whether the call is live, how long it has
- * run or ran, and the voice model, with End call while it is live.
+ * person is in, so it stays a conversation, read as a transcript, whole.
+ * Each line is the speaker's name over what they said, You or the
+ * teammate, and the work the teammate went off to do between two lines is
+ * folded where it fell, one line saying what it checked and how many steps,
+ * that opens to them. The head says whether the call is live, the voice
+ * model and how long it has run or ran; the band has End call while it is
+ * live.
  */
 
 /** How long a call has run, as a clock: 12:48, or 1:02:09 past the hour. */
@@ -53,7 +54,7 @@ export function CallPane({
 	onChanged,
 	onOpen,
 	onBack,
-	onClose,
+	said = null,
 }: {
 	open: ThreadRef;
 	row: ThreadSummary | undefined;
@@ -63,7 +64,8 @@ export function CallPane({
 	onChanged(): void;
 	onOpen(open: ThreadRef): void;
 	onBack(): void;
-	onClose(): void;
+	/** What the window's menu or rail was refused with, said here as the conversation would. */
+	said?: string | null;
 }) {
 	const id = open.thread;
 	const { events, streaming, more, earlier, prompt, interrupt } = useThread(id);
@@ -81,7 +83,7 @@ export function CallPane({
 	const endedAt = live ? undefined : (hungUp ?? link?.at ?? row?.updatedAt);
 	// The voice the desk puts on its calls: a live model by its name, else Turn by turn.
 	const status = useRoomRead("voice.status", "", live);
-	const model = !live || status === undefined ? undefined : status.front !== undefined ? liveName(status.front.providerId) : "Turn by turn";
+	const model = !live || status === undefined ? undefined : status.front !== undefined ? liveName(status.front.providerId) : "Hotline Voice";
 	const placedOn = events.find((event): event is Extract<TranscriptEvent, { kind: "user" }> => event.kind === "user" && event.client !== undefined)?.client;
 	const [refused, setRefused] = useState<string | null>(null);
 	const refuse = (error: unknown) => setRefused(error instanceof Error ? error.message : String(error));
@@ -100,7 +102,7 @@ export function CallPane({
 			title={row?.title ?? link?.title ?? open.title ?? "Call"}
 			personaId={teammate.id}
 			name={teammate.name}
-			from={placedOn === "phone" ? "from the phone" : placedOn === "desktop" ? "from the desktop" : undefined}
+			from={placedOn === "phone" ? "the phone" : placedOn === "desktop" ? "the desktop" : undefined}
 			live={live}
 			startedAt={startedAt}
 			endedAt={endedAt}
@@ -114,10 +116,9 @@ export function CallPane({
 			{...(live && !here ? { onCall: () => void startCall(undefined, { personaId: teammate.id, name: teammate.name, thread: id }).catch(refuse) } : {})}
 			onOpenThread={onOpen}
 			onBack={onBack}
-			onClose={onClose}
-			refused={refused}
+			refused={refused ?? said}
 			open={powersOf("call", state).say}
-			composer={powersOf("call", state).say ? <ThreadComposer thread={id} name={teammate.name} working={working} prompt={prompt} interrupt={interrupt} /> : null}
+			composer={powersOf("call", state).say ? <ThreadComposer thread={id} name={teammate.name} working={working} prompt={prompt} interrupt={interrupt} onRefused={refuse} /> : null}
 		/>
 	);
 }
@@ -158,7 +159,6 @@ export function CallPage({
 	onCall,
 	onOpenThread,
 	onBack,
-	onClose,
 	refused = null,
 	composer = null,
 	now: fixedNow,
@@ -188,7 +188,6 @@ export function CallPage({
 	onCall?(): void;
 	onOpenThread?(open: ThreadRef): void;
 	onBack(): void;
-	onClose(): void;
 	refused?: string | null;
 	composer?: ReactNode;
 	/** The time to count from, for a test; the clock otherwise. */
@@ -197,16 +196,12 @@ export function CallPage({
 	const now = useNow(live && fixedNow === undefined);
 	const at = fixedNow ?? now;
 	const length = startedAt === undefined ? undefined : callClock((live ? at : (endedAt ?? at)) - startedAt);
+	const unnamed = title.trim() === "" || title.trim() === "Call";
 	const written = useMemo(() => toBlocks(heardOnce(events.filter((event) => event.kind !== "link"), true), true), [events]);
 	const blocks = useMemo(() => withStreaming(written, streaming), [written, streaming]);
 	return (
 		<section className="dock-page" aria-label={`Call with ${name}: ${title}`}>
-			<Band>
-				<button type="button" className="control btn-icon -ml-1" title="Back" aria-label="Back" onClick={onBack}>
-					<ArrowLeftIcon />
-				</button>
-				<BandKind kind={threadFamily("call")} live={live} state={live ? "live" : "ended"} tone="quiet" />
-				{(length !== undefined || model !== undefined) && <span className="instrument shrink-0 text-ink-3">{[length, model].filter(Boolean).join(" · ")}</span>}
+			<ThreadBand title={unnamed ? name : title} kind={threadFamily("call")} state={live ? "live" : "ended"} onBack={onBack}>
 				{onCall !== undefined && (
 					<button type="button" className="control btn-quiet px-2 text-sm" title="Take this call here" onClick={onCall}>
 						Call
@@ -217,16 +212,24 @@ export function CallPage({
 						End call
 					</button>
 				)}
-				<PaneClose onClose={onClose} />
-			</Band>
-			<PaneHead kind={threadFamily("call")} title={title} meta={[from, name, startedAt !== undefined && startedWords(startedAt)]} />
+			</ThreadBand>
+			{/* A call not yet named is headed by who it is with: the band above already says Call. */}
+			<PaneHead
+				line={<StateLine word={live ? "On the call now" : "Ended"} detail={model} time={length} />}
+				facts={[
+					["With", unnamed ? undefined : name],
+					["From", from],
+					["Started", startedAt !== undefined ? clockWords(startedAt) : undefined],
+				]}
+			/>
+			<SectionRule title="Transcript" status={live ? "live" : "stopped"} count={blocks.filter((block) => block.kind === "event" && (block.event.kind === "user" || block.event.kind === "agent")).length} />
 			<LiveStream following={`${thread.kind}:${thread.key}`} count={blocks.length} content={blocks} live={working}>
 				{more && onEarlier !== undefined && (
 					<button type="button" className="control btn btn-sm mb-3 self-center" onClick={() => void onEarlier()}>
 						Earlier lines
 					</button>
 				)}
-				<ol className="call-transcript" aria-label="Transcript">
+				<ol className="call-pane-transcript" aria-label="Transcript">
 					{blocks.map((block) => (
 						<CallRow key={block.kind === "event" ? block.event.id : block.id} block={block} personaId={personaId} name={name} live={working} onOpenThread={onOpenThread} />
 					))}
@@ -304,6 +307,13 @@ function CallRow({
 		case "credential_ask":
 			return <li><CardHome event={event} personaId={personaId} onOpenThread={onOpenThread} /></li>;
 		case "notice":
+			// A failure reads as the conversation reads it: its title and plain words, the report behind Details.
+			if (event.level === "error")
+				return (
+					<li>
+						<ErrorCard text={event.text} />
+					</li>
+				);
 			return (
 				<li className="rule-line rule-line-plain" style={{ color: event.level === "info" ? "var(--ink-3)" : event.level === "warn" ? "var(--warn)" : "var(--danger)" }}>
 					<span className="selectable font-normal">{event.text}</span>
@@ -316,7 +326,7 @@ function CallRow({
 	}
 }
 
-/** A line said on the call: who said it in the left column, the words in the right. */
+/** A line said on the call: who said it, and under the name the words. */
 function CallLine({ who, mine = false, children }: { who: string; mine?: boolean; children: ReactNode }) {
 	return (
 		<li className="call-line" data-mine={mine || undefined}>
@@ -352,12 +362,16 @@ function CallWork({ items, live }: { items: Step[]; live: boolean }) {
 	return (
 		<div className="call-work">
 			<button type="button" className="call-work-head" aria-expanded={open} onClick={() => setOpen((was) => !was)}>
-				<span aria-hidden="true" className={`call-work-dot ${live ? "beat" : ""}`} data-live={live || undefined} />
+				<Mark kind={live ? "live" : "done"} />
 				<span className="min-w-0 truncate">{what}</span>
-				{steps > 0 && <span className="shrink-0 text-ink-3">· {steps === 1 ? "1 step" : `${steps} steps`}</span>}
-				{open ? <ChevronDownIcon className="shrink-0 text-ink-3" /> : <ChevronRightIcon className="shrink-0 text-ink-3" />}
+				{steps > 0 && <span className="call-work-fact">{steps === 1 ? "1 step" : `${steps} steps`}</span>}
+				{open ? <ChevronDownIcon className="spine-chevron" /> : <ChevronRightIcon className="spine-chevron" />}
 			</button>
-			{open && <TrailSteps items={items} settled={!live} hot={hot} />}
+			{open && (
+				<div className="spine-nested">
+					<TrailSteps items={items} settled={!live} hot={hot} />
+				</div>
+			)}
 		</div>
 	);
 }

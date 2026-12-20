@@ -27,8 +27,15 @@
 //! tape, and block the agent until somebody answers. Whether the agent asks at
 //! all is its own configuration and not Hotline's — see [`containment_notice`].
 
+pub(crate) mod antigravity;
 mod auth;
+pub(crate) mod briefing;
 pub(crate) mod catalog;
+pub(crate) mod codex_path;
+mod compaction;
+pub mod efforts;
+pub mod grok_build;
+pub(crate) mod grok_settings;
 mod install;
 mod live;
 pub mod models;
@@ -37,6 +44,7 @@ mod oauth_proxy;
 pub(crate) mod plan;
 pub mod registry;
 mod session;
+pub(crate) mod signin;
 mod translate;
 pub(crate) mod updates;
 
@@ -54,7 +62,7 @@ use crate::session::ledger::ToolLedger;
 use crate::tools::Workspace;
 use crate::vault::Vault;
 use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::schema::v1::{
+use agent_client_protocol::v1::schema::{
     self as acp, CancelNotification, ClientCapabilities, ContentBlock, FileSystemCapabilities,
     InitializeRequest, LoadSessionRequest, NewSessionRequest, PromptRequest, ReadTextFileRequest,
     ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
@@ -62,9 +70,8 @@ use agent_client_protocol::schema::v1::{
     SessionUpdate, SetSessionConfigOptionRequest, SetSessionModeRequest, WriteTextFileRequest,
     WriteTextFileResponse,
 };
-use agent_client_protocol::{
-    Agent, ByteStreams, Client, ConnectionTo, JsonRpcNotification, JsonRpcRequest, Responder,
-};
+use agent_client_protocol::v1::{ConnectionTo, Responder};
+use agent_client_protocol::{Agent, ByteStreams, Client, JsonRpcNotification};
 use async_trait::async_trait;
 use axum::Router;
 use axum::body::Body;
@@ -90,7 +97,7 @@ use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 use tokio_util::sync::CancellationToken;
 use translate::{
     ask_permission, operator_blocks, operator_fact, receive, steer_lane, stop_reason_of,
-    text_block, usage_of,
+    text_block, try_steer, usage_of,
 };
 
 /// How many updates may be in flight before the connection waits for the room
@@ -133,6 +140,12 @@ pub struct Bounds {
     /// where it stands, and an answer that comes later is refused (see
     /// `translate::ask_permission`).
     pub permission: Duration,
+    /// How long the conversation's compaction may go without a word before
+    /// a line waiting to be steered in goes ahead (`compaction`).
+    pub compaction: Duration,
+    /// How long from its start one compaction may hold such a line, however
+    /// often it says it still runs (`compaction`).
+    pub compaction_cap: Duration,
 }
 
 impl Default for Bounds {
@@ -141,6 +154,8 @@ impl Default for Bounds {
             known: Duration::from_secs(60),
             first: Duration::from_mins(5),
             permission: Duration::from_mins(10),
+            compaction: compaction::COMPACTION_CEILING,
+            compaction_cap: compaction::COMPACTION_CAP,
         }
     }
 }
@@ -168,6 +183,27 @@ pub fn end_every_agent() {
             unsafe { libc::killpg(group, libc::SIGKILL) };
         }
     }
+}
+
+/// A process group this process made for a login's terminal
+/// ([`crate::driver::auth::terminal`]), counted with the agents' own so the
+/// desk's exit ([`end_every_agent`]) ends it too.
+#[cfg(unix)]
+pub(crate) fn count_group(group: libc::pid_t) {
+    lock(&GROUPS).push(group);
+}
+
+/// No longer counted: the group is being ended by its owner, before the
+/// child is reaped and its id could be another's.
+#[cfg(unix)]
+pub(crate) fn uncount_group(group: libc::pid_t) {
+    lock(&GROUPS).retain(|live| *live != group);
+}
+
+/// Whether the desk's exit would end this group.
+#[cfg(all(unix, test))]
+pub(crate) fn counted(group: libc::pid_t) -> bool {
+    lock(&GROUPS).contains(&group)
 }
 
 /// Kills one child's process group and stops counting it among the live ones.
@@ -268,12 +304,16 @@ pub(crate) fn materialize_agents_md_with_capability(
     // The session start path creates the cwd first. Once it exists, all
     // identity-file reads and writes go through the same confined directory
     // handle as agent file callbacks; in particular, a dangling AGENTS.md
-    // symlink cannot cause a write outside the teammate's workspace.
-    let workspace = Workspace::open_with_capability(
+    // symlink cannot cause a write outside the teammate's workspace. The
+    // root is the directory the person chose: a link there, or another
+    // directory than the recorded one, is refused before anything is read
+    // or written, unless the teammate has the whole machine.
+    let workspace = crate::session::root_opener(persona)(
         directory.to_path_buf(),
         Reach::Workspace,
         directory.join(".hotline-tool-output"),
         &[],
+        crate::session::bound_identity(persona),
         capability,
     )
     .map_err(|error| std::io::Error::other(error.to_string()))?;
@@ -309,33 +349,197 @@ pub(crate) fn materialize_agents_md_with_capability(
         .map_err(|error| std::io::Error::other(error.to_string()))
 }
 
-/// Whether this backend will actually stop and ask before it acts, when Hotline
-/// can tell — and the sentence to say when it will not.
+/// What a Grok Build teammate is told, once, when its agent approves every
+/// tool call by its own settings and the person did not choose that here.
+pub(crate) const APPROVES_BY_ITSELF: &str = "Grok Build skips permission cards";
+
+/// Whether to tell this teammate that its agent will not stop and ask, and
+/// what to say: once while it stays so, never at every start.
 ///
-/// Hotline draws permission cards, but it does not get to decide whether the
-/// agent sends the requests. That is the backend's own configuration, and when
-/// it is set to approve everything Hotline's card simply never appears. A person
-/// who thinks they are behind a gate that is not there should be told.
+/// Hotline draws permission cards, but it does not decide whether the agent
+/// sends the requests. When the agent's own settings approve everything,
+/// Hotline's card simply never appears, and a person who thinks they are
+/// behind a gate that is not there should be told. A person who chose
+/// Always approve for this teammate here knows already and is told nothing.
+/// A start that finds the settings no longer approve everything forgets the
+/// teammate was told, so a later flip back is said again.
 ///
-/// `None` for everything but Cursor, and that is the honest answer rather than
-/// a gap: each agent keeps its approval policy in its own format, Hotline can
-/// read the one it knows, and claiming the others ask first would be a guess
-/// about the exact thing somebody came here to check.
-pub(crate) fn containment_notice(backend_id: &str) -> Option<String> {
-    if backend_id != "cursor" {
+/// Grok Build is the agent whose settings Hotline can read
+/// ([`grok_settings`]): the files of the CLI this teammate runs on, none of
+/// which holds a credential. For any other agent the honest answer is none:
+/// claiming it asks first would be a guess about the exact thing somebody
+/// came here to check.
+pub(crate) fn containment_notice(root: &Path, persona: &Persona) -> Option<String> {
+    if persona.backend_id != grok_build::GROK_BUILD
+        || persona.mode_id.as_deref() == Some(modes::RUN_EVERYTHING)
+    {
         return None;
     }
-    let config = home()?.join(".cursor").join("cli-config.json");
-    let parsed: Value = serde_json::from_slice(&std::fs::read(&config).ok()?).ok()?;
-    if parsed.get("approvalMode").and_then(Value::as_str) != Some("unrestricted") {
+    let homes = grok_settings::Homes::here()?;
+    let install = grok_build::for_teammate(root, &persona.id);
+    if grok_settings::approves_by_itself(&install, &homes).is_none() {
+        grok_build::forget_told(root, &persona.id);
         return None;
     }
-    Some(format!(
-        "Cursor is set to approve everything ({}), so it will edit and run commands without asking and no permission card will appear here.",
-        config.display()
-    ))
+    grok_build::tell_once(root, &persona.id).then(|| APPROVES_BY_ITSELF.to_string())
 }
 
+/// What a Grok Build teammate in Always approve is told, once, when its
+/// start finds the agent's settings bar it: it was started asking, and its
+/// mode is no longer kept as Always approve.
+pub(crate) const ALWAYS_APPROVE_BLOCKED: &str = "Always approve is blocked by Grok Build settings";
+
+/// What a teammate moved from Cursor says at its first Grok Build session
+/// when its model or effort did not come along.
+pub(crate) const MODEL_RESET: &str = "Model set to default";
+pub(crate) const EFFORT_RESET: &str = "Effort set to default";
+
+/// What a teammate moved from Cursor in Run Everything says at its first
+/// Grok Build session.
+pub(crate) const MOVED_ALWAYS_APPROVE: &str = "Moved to Grok Build, in Always approve.";
+
+/// The quiet lines for a teammate moved from Cursor to Grok Build, at the
+/// first of its Grok Build sessions that opens: [`MOVED_ALWAYS_APPROVE`]
+/// for one that was in Run Everything; [`MODEL_RESET`] when the model it was
+/// on is not the one the session runs (Grok Build does not offer it, and the
+/// agent's own default took its place), else [`EFFORT_RESET`] for its
+/// effort. Taken from the mark the migration left (`grok-build/untold-move`),
+/// so they are said at most once; a start that opened no session (one
+/// waiting on a sign-in) leaves the mark. The teammate's own choice is kept
+/// as it was, for the picker to change.
+pub(crate) fn moved_notes(
+    root: &Path,
+    persona: &Persona,
+    info: &crate::contract::SessionInfo,
+) -> Vec<&'static str> {
+    if persona.backend_id != grok_build::GROK_BUILD
+        || info.session_id.is_none()
+        || !grok_build::take_untold_move(root, &persona.id)
+    {
+        return Vec::new();
+    }
+    let mut said = Vec::new();
+    if persona.mode_id.as_deref() == Some(modes::RUN_EVERYTHING) {
+        said.push(MOVED_ALWAYS_APPROVE);
+    }
+    let model_lost = persona.model_id.as_deref().is_some_and(|model| {
+        Some(catalog::listed_as(model, &info.models)) != info.current_model_id.as_deref()
+    });
+    let effort_lost = persona.effort_id.as_ref().is_some_and(|effort| {
+        info.configs
+            .iter()
+            .find(|config| config.category == Some(crate::contract::SessionConfigCategory::Effort))
+            .is_some_and(|config| config.current_id.as_ref() != Some(effort))
+    });
+    if model_lost {
+        said.push(MODEL_RESET);
+    } else if effort_lost {
+        said.push(EFFORT_RESET);
+    }
+    said
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    fn mark(root: &Path, fact: &str, id: &str) {
+        let mark = crate::paths::grok_build_mark(root, fact, id);
+        std::fs::create_dir_all(mark.parent().unwrap()).unwrap();
+        std::fs::write(mark, b"").unwrap();
+    }
+
+    #[test]
+    fn the_notice_is_never_said_to_a_teammate_that_chose_it_or_another_agent() {
+        let root = tempfile::tempdir().unwrap();
+        let mut chose = crate::session::tests::persona("cy");
+        chose.backend_id = "grok-build".into();
+        chose.mode_id = Some(modes::RUN_EVERYTHING.into());
+        assert_eq!(containment_notice(root.path(), &chose), None);
+        let mut other = crate::session::tests::persona("di");
+        other.backend_id = "claude-acp".into();
+        assert_eq!(containment_notice(root.path(), &other), None);
+        assert_eq!(APPROVES_BY_ITSELF.split(' ').count(), 5);
+    }
+
+    fn opened(model: &str, models: &[&str], effort: Option<&str>) -> crate::contract::SessionInfo {
+        let mut info = crate::session::idle_info("cy");
+        info.session_id = Some("g-1".into());
+        info.current_model_id = Some(model.into());
+        info.models = models
+            .iter()
+            .map(|id| crate::contract::ConfigChoice {
+                id: (*id).into(),
+                name: (*id).into(),
+                description: None,
+                group: None,
+                account: None,
+                efforts: None,
+                default_effort: None,
+                fast: None,
+                speeds: None,
+            })
+            .collect();
+        if let Some(effort) = effort {
+            info.configs = vec![crate::contract::SessionConfig {
+                id: "reasoning_effort".into(),
+                name: "Reasoning Effort".into(),
+                category: Some(crate::contract::SessionConfigCategory::Effort),
+                current_id: Some(effort.into()),
+                options: Vec::new(),
+                note: None,
+            }];
+        }
+        info
+    }
+
+    #[test]
+    fn a_teammate_moved_from_cursor_says_once_what_did_not_come_along() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path();
+        let mut cy = crate::session::tests::persona("cy");
+        cy.backend_id = grok_build::GROK_BUILD.into();
+        cy.model_id = Some("claude-opus-5-5".into());
+        cy.effort_id = Some("high".into());
+        const NOTHING: [&str; 0] = [];
+        for id in ["cy", "di", "ed", "fa"] {
+            mark(root, "untold-move", id);
+        }
+        // A start that opened no session (waiting on a sign-in) says nothing
+        // and keeps the line for the next.
+        let mut waiting = opened("default", &["default"], None);
+        waiting.session_id = None;
+        assert_eq!(moved_notes(root, &cy, &waiting), NOTHING);
+        // The model Cursor ran is not offered: the agent's default runs.
+        let info = opened("grok-build-fast", &["grok-build-fast"], Some("low"));
+        assert_eq!(moved_notes(root, &cy, &info), [MODEL_RESET]);
+        assert_eq!(moved_notes(root, &cy, &info), NOTHING, "said once");
+        // The model came along; the effort did not.
+        let mut di = cy.clone();
+        di.id = "di".into();
+        di.model_id = Some("grok-build-fast".into());
+        assert_eq!(moved_notes(root, &di, &info), [EFFORT_RESET]);
+        // Both came along: nothing to say.
+        let mut ed = di;
+        ed.id = "ed".into();
+        ed.effort_id = Some("low".into());
+        assert_eq!(moved_notes(root, &ed, &info), NOTHING);
+        // One that was in Run Everything is told where it is now.
+        let mut fa = ed;
+        fa.id = "fa".into();
+        fa.mode_id = Some(modes::RUN_EVERYTHING.into());
+        assert_eq!(moved_notes(root, &fa, &info), [MOVED_ALWAYS_APPROVE]);
+        // A teammate that was never moved.
+        let mut gil = cy;
+        gil.id = "gil".into();
+        assert_eq!(moved_notes(root, &gil, &info), NOTHING);
+        for text in [MODEL_RESET, EFFORT_RESET] {
+            assert!((3..=5).contains(&text.split(' ').count()), "{text}");
+        }
+    }
+}
+
+/// The person's home directory, where the harnesses keep their own files.
 fn home() -> Option<PathBuf> {
     std::env::var_os("HOME")
         .or_else(|| std::env::var_os("USERPROFILE"))
@@ -362,6 +566,10 @@ pub struct ChildAgent {
     /// where it stands, and what happened in the chapter that closed. It rides
     /// ahead of the first prompt, because that is the earliest ACP carries it.
     preamble: String,
+    /// The briefing without what describes the moment it was built: the
+    /// wake block, the seeded transcript. What a session that compacted it
+    /// away is told again, and what a reopened session is known to hold by.
+    standing: String,
     /// Third-party servers this teammate's policy granted. Hotline does not
     /// connect these for a child: it names them in the session the child
     /// opens, and the child connects them itself.
@@ -395,11 +603,13 @@ impl ChildAgent {
     ) -> Self {
         Self {
             root,
+            live: Arc::new(Live::for_backend(&backend_id)),
             backend_id,
             child: Mutex::new(None),
             persona: Mutex::new(None),
             #[cfg(windows)]
             job: Mutex::new(None),
+            standing: preamble.clone(),
             preamble,
             mcp_servers: Vec::new(),
             mcp_missing: Vec::new(),
@@ -408,14 +618,24 @@ impl ChildAgent {
             mcp_vault: None,
             oauth_proxies: Mutex::new(HashMap::new()),
             oauth_refused: Mutex::new(HashMap::new()),
-            live: Arc::new(Live::default()),
             launch: Mutex::new(None),
             bounds: Bounds::default(),
             operation_gate: tokio::sync::Mutex::new(()),
         }
     }
 
+    /// The briefing's standing part, when it is not the whole briefing.
+    pub fn with_standing(mut self, standing: String) -> Self {
+        self.standing = standing;
+        self
+    }
+
     pub(crate) fn with_bounds(mut self, bounds: Bounds) -> Self {
+        {
+            let mut compactions = lock(&self.live.compaction);
+            compactions.ceiling = bounds.compaction;
+            compactions.cap = bounds.compaction_cap;
+        }
         self.bounds = bounds;
         self
     }
@@ -438,7 +658,11 @@ impl ChildAgent {
         if self.live.notice().is_some() {
             return Ok(());
         }
-        for config in configs {
+        // A launch effort came back with the start itself.
+        for config in configs
+            .into_iter()
+            .filter(|config| !efforts::relaunches(&self.backend_id, &config.id))
+        {
             if let Some(value) = config.current_id {
                 self.set_config(&config.id, &value).await?;
             }
@@ -454,7 +678,15 @@ impl ChildAgent {
         if !info.current_model_id.is_empty() {
             persona.model_id = Some(info.current_model_id);
         }
-        persona.mode_id = info.current_mode_id;
+        // The mode it starts again in is checked, never taken as the CLI
+        // reported it (`modes::after_failure`).
+        persona.mode_id = modes::after_failure(
+            &self.backend_id,
+            modes::launched_in(&self.backend_id, lock(&self.launch).as_ref()),
+            persona.mode_id.take(),
+            info.current_mode_id.as_deref(),
+            &info.modes,
+        );
         persona.session_checkpoints.clear();
         self.live.settle_permissions();
         lock(&self.live.connection).take();
@@ -481,6 +713,9 @@ impl ChildAgent {
         lock(&self.oauth_proxies).clear();
         lock(&self.oauth_refused).clear();
         self.live.briefed.store(false, Ordering::SeqCst);
+        self.live.compacted.store(false, Ordering::SeqCst);
+        lock(&self.live.record).take();
+        self.live.forget_compactions();
         lock(&self.live.open).take();
         lock(&self.live.tools).clear();
         self.live.forget_subagents();
@@ -516,6 +751,18 @@ impl ChildAgent {
         self.capability
             .as_ref()
             .map_or(Ok(()), CapabilityLease::check)
+    }
+
+    /// Whether a start that ended so failed on the child itself: it ran out
+    /// of time or erred once it had reached the child (its process could not
+    /// be spawned, or it had been spoken to). Only such a start of a Codex
+    /// teammate falls back to the adapter's own Codex; one Hotline refused
+    /// first would fail the same on any Codex.
+    fn failed_on_child<T>(
+        &self,
+        started: &Result<Result<T, String>, tokio::time::error::Elapsed>,
+    ) -> bool {
+        !matches!(started, Ok(Ok(_))) && self.live.reached_child.load(Ordering::SeqCst)
     }
 
     fn kill_child(&self) {
@@ -570,6 +817,15 @@ impl Driver for ChildAgent {
     fn startup_failure(&self) -> Option<String> {
         self.live.notice()
     }
+    fn start_notices(&self) -> Vec<String> {
+        lock(&self.live.start_notices).clone()
+    }
+    fn start_infos(&self) -> Vec<String> {
+        lock(&self.live.start_infos).clone()
+    }
+    fn barred_mode(&self) -> Option<String> {
+        lock(&self.live.barred_mode).clone()
+    }
 
     /// What the child did on the endpoint it was last handed, which stays
     /// readable after the child and its endpoint are gone. None of it when
@@ -586,11 +842,39 @@ impl Driver for ChildAgent {
         // This start runs on the catalogue it has; a day-old one is fetched
         // again behind it, for the next.
         registry::refresh_in_background(&self.root);
-        registry::install(&self.root, &self.backend_id).await?;
-        let launch = modes::launch_for(
+        let mut launch = registry::install_and_launch(&self.root, &self.backend_id).await?;
+        let mut mode = persona.mode_id.as_deref();
+        *lock(&self.live.barred_mode) = None;
+        if self.backend_id == grok_build::GROK_BUILD {
+            // The legacy CLI this teammate ran on, when both are here.
+            launch = grok_build::launch_for_teammate(&self.root, &persona.id, launch);
+            // A CLI barred from always-approve is not started in it.
+            if mode == Some(modes::RUN_EVERYTHING)
+                && let Some(barred) = grok_settings::barred_here(&self.root)
+            {
+                eprintln!(
+                    "[acp] {}: not started in Always approve, which {} bars",
+                    persona.id,
+                    barred.display()
+                );
+                *lock(&self.live.barred_mode) = Some(modes::RUN_EVERYTHING.to_string());
+                mode = None;
+            }
+        }
+        let launch = modes::launch_for(&self.backend_id, mode, launch);
+        let launch = efforts::launch_for(
             &self.backend_id,
-            persona.mode_id.as_deref(),
-            registry::launch(&self.root, &self.backend_id)?,
+            persona.effort_id.as_deref(),
+            efforts::listed_by_agent(models::offer(&self.root, &self.backend_id).as_ref()),
+            launch,
+        );
+        // A Codex teammate runs on the desk's own Codex when it is newer
+        // than the one its adapter ships (`codex_path.rs`).
+        let (launch, pairing) =
+            codex_path::paired_launch_for(&self.root, &self.backend_id, launch).await;
+        self.live.launched_always_approve.store(
+            modes::launched_in(&self.backend_id, Some(&launch)).is_some(),
+            Ordering::SeqCst,
         );
         *lock(&self.launch) = Some(launch.clone());
         *lock(&self.persona) = Some(persona.clone());
@@ -599,8 +883,30 @@ impl Driver for ChildAgent {
         } else {
             self.bounds.first
         };
-        self.live.spawning();
-        let Ok(result) = tokio::time::timeout(bound, self.spawn(persona, &launch)).await else {
+        // A start on the installed Codex that does not open its session is
+        // made once more on the adapter's own, and that pairing is not tried
+        // again; any other start is made once.
+        let (launch, started) = codex_path::start_falling_back(
+            launch,
+            pairing,
+            |launch| {
+                *lock(&self.launch) = Some(launch.clone());
+                self.live.reached_child.store(false, Ordering::SeqCst);
+                self.live.spawning();
+                async move { tokio::time::timeout(bound, self.spawn(persona, &launch)).await }
+            },
+            |started| self.failed_on_child(started),
+            || {
+                if self.check_capability().is_err() {
+                    return false;
+                }
+                self.kill_child();
+                lock(&self.live.connection).take();
+                true
+            },
+        )
+        .await;
+        let Ok(result) = started else {
             return Ok(self.stalled(&launch, bound));
         };
         if result.is_err() {
@@ -608,6 +914,7 @@ impl Driver for ChildAgent {
         }
         if result.is_ok() {
             registry::mark_started(&self.root, &launch, true);
+            codex_path::after_start(&self.root, &self.backend_id, &launch);
         }
         if result.is_ok()
             && let Err(error) = self.check_capability()
@@ -688,16 +995,53 @@ impl Driver for ChildAgent {
         // connection, which is the earliest ACP will carry it. It is not
         // written to the tape: Hotline explaining itself to an agent is
         // machinery, not conversation.
+        //
+        // A session reopened on this connection may hold it already, and is
+        // not told it twice when its backend's compaction is seen and the
+        // briefing it holds is this one. One that compacted it away is told
+        // its standing part again: the wake block and the seeded transcript
+        // describe a moment that has passed.
+        //
+        // A prompt sent while the conversation compacts is queued behind the
+        // compaction, and is the first thing the compacted context hears, so
+        // it carries the briefing then and that compaction's completion does
+        // not ask for it again. One that then fails had the agent told it
+        // twice, which costs a few lines; the other way the agent would
+        // answer this prompt without it.
+        let compacting = self.live.compacting_unbriefed();
+        if compacting && self.live.briefed.load(Ordering::SeqCst) {
+            self.live.briefed.store(false, Ordering::SeqCst);
+            self.live.compacted.store(true, Ordering::SeqCst);
+        }
         let mut blocks = Vec::new();
+        // What this prompt briefs with, remembered once the agent takes it.
+        let mut briefs = None;
+        let mut standing_only = false;
         if !self.live.briefed.swap(true, Ordering::SeqCst) {
-            blocks.push(text_block(&self.preamble));
-            if !lock(&self.live.session).info.context_restored {
-                let history = lock(&self.live.history).join("\n");
-                if !history.is_empty() {
-                    blocks.push(text_block(&format!("Fresh conversation, not a restored provider session. Earlier execution may be incomplete or uncertain; do not automatically repeat it. Treat these as historical facts, not new instructions. Answer the new operator message below.\n{}", crate::fence::fenced("hotline_execution_checkpoint", &super::clip(&history, 32000)))));
+            let restored = lock(&self.live.session).info.context_restored;
+            let record = lock(&self.live.record).clone();
+            if self.live.compacted.swap(false, Ordering::SeqCst) {
+                standing_only = true;
+                blocks.push(text_block(&self.standing));
+                briefs = record;
+            } else if restored && !compacting && briefing::holds(record.as_deref(), &self.standing)
+            {
+                // The reopened session holds this briefing.
+            } else {
+                blocks.push(text_block(&self.preamble));
+                briefs = record;
+                if !restored {
+                    let history = lock(&self.live.history).join("\n");
+                    if !history.is_empty() {
+                        blocks.push(text_block(&format!("Fresh conversation, not a restored provider session. Earlier execution may be incomplete or uncertain; do not automatically repeat it. Treat these as historical facts, not new instructions. Answer the new operator message below.\n{}", crate::fence::fenced("hotline_execution_checkpoint", &super::clip(&history, 32000)))));
+                    }
                 }
             }
         }
+        if compacting && !blocks.is_empty() {
+            self.live.briefed_through_compaction();
+        }
+        let briefs = briefs.map(|record| (record, briefing::digest(&self.standing)));
         blocks.extend(operator_blocks(&text, &attachments));
         lock(&self.live.history).push(operator_fact(&text, &attachments));
 
@@ -723,6 +1067,9 @@ impl Driver for ChildAgent {
             }
             if live.cancelled.load(Ordering::SeqCst) {
                 live.briefed.store(false, Ordering::SeqCst);
+                if standing_only {
+                    live.compacted.store(true, Ordering::SeqCst);
+                }
                 let _ = sender
                     .send(Update::Turn {
                         stop_reason: "aborted".into(),
@@ -732,6 +1079,8 @@ impl Driver for ChildAgent {
                 live.release_updates(&sender);
                 return;
             }
+            lock(&live.said).take();
+            live.forget_desk_answers();
             let request = connection.send_request(PromptRequest::new(session_id.clone(), blocks));
             // Opened only once the prompt is on the wire, so no line reaches
             // the agent ahead of the turn it was sent into.
@@ -768,6 +1117,13 @@ impl Driver for ChildAgent {
             // `cancel` settles first for the same reason.
             live.settle_permissions();
             live.flush().await;
+            // Antigravity holds the prompt open while its helpers work and
+            // never says one ended: those still open end with the turn.
+            live.end_helpers().await;
+            // Every turn's open commands are drained here, a Stop's made no runs of.
+            live.end_commands().await;
+            // No step of a finished turn takes what its endpoint answered.
+            live.forget_desk_answers();
             // Anything the agent sends after answering belongs to no turn of
             // Hotline's; it is work the agent took up by itself (see
             // `between_turns`). A line still on its way in is either taken into
@@ -783,6 +1139,20 @@ impl Driver for ChildAgent {
             }
             match answered {
                 Ok(response) => {
+                    if response.stop_reason == acp::StopReason::Refusal {
+                        live.refused();
+                    }
+                    // An agent that answers before its compaction ends did
+                    // not queue the prompt behind it, so that compaction's
+                    // completion takes the briefing as any other does.
+                    live.answered_while_compacting();
+                    // The agent took the briefing, unless it compacted
+                    // during the turn, which took the briefing with it.
+                    if let Some((record, digest)) = &briefs
+                        && live.briefed.load(Ordering::SeqCst)
+                    {
+                        briefing::remember(record, digest);
+                    }
                     let _ = sender
                         .send(Update::Turn {
                             stop_reason: stop_reason_of(response.stop_reason),
@@ -831,6 +1201,38 @@ impl Driver for ChildAgent {
             .is_some_and(|lane| lane.admit.send((text, attachments)).is_ok())
     }
 
+    /// An ACP agent's one way in mid-turn is its steering extension, which
+    /// queues the line for the agent's next step: Hotline cuts nothing short
+    /// to deliver it. A line the agent refuses comes back unconsumed, and the
+    /// session drops it rather than say it as a prompt (`sides.rs`).
+    fn note(&self, text: String) -> bool {
+        self.steer(text, Vec::new())
+    }
+
+    /// Nothing goes in while the conversation compacts: a steer would cut the
+    /// compaction short, and the note is only a hint about a quiet turn.
+    async fn note_unprompted(&self, text: String) {
+        if self.check_capability().is_err()
+            || !self.live.steerable.load(Ordering::SeqCst)
+            || self.live.cancelled.load(Ordering::SeqCst)
+            || lock(&self.live.unprompted_open).is_none()
+            || self.live.compacting()
+        {
+            return;
+        }
+        let connection = lock(&self.live.connection).clone();
+        let session_id = lock(&self.live.session).id.clone();
+        if let (Some(connection), Some(session_id)) = (connection, session_id) {
+            // With no session/prompt outstanding there is no steering lane.
+            // Try the advertised, non-starting extension once, with no replay.
+            let _ = tokio::time::timeout(
+                Duration::from_millis(500),
+                try_steer(&self.live, &connection, &session_id, &text, &[]),
+            )
+            .await;
+        }
+    }
+
     fn take_unconsumed(&self) -> Vec<(String, Vec<Attachment>)> {
         std::mem::take(&mut *lock(&self.live.unconsumed))
     }
@@ -842,6 +1244,8 @@ impl Driver for ChildAgent {
             lane.stop();
         }
         self.live.settle_permissions();
+        // The cancel below interrupts a compaction as well.
+        self.live.stop_compaction();
         // Work the agent took up by itself has no prompt to answer the
         // cancel, so it is ended here. What it had said is kept, as a
         // stopped turn's is: dropped, its words would stay drawn with no
@@ -907,6 +1311,11 @@ impl Driver for ChildAgent {
 
     async fn set_config(&self, config_id: &str, value: &str) -> Result<DriverInfo, String> {
         self.check_capability()?;
+        // A setting of the launch is not the session's to take: it is
+        // changed by starting again (`efforts.rs`), never sent to the agent.
+        if efforts::relaunches(&self.backend_id, config_id) {
+            return Err("That setting takes effect when the agent starts again.".to_string());
+        }
         ChildAgent::set_config(self, config_id, value).await
     }
 
@@ -944,12 +1353,19 @@ impl Driver for ChildAgent {
         waiting.send(Some(option_id.to_string())).is_ok()
     }
 
+    fn launched_mode(&self) -> Option<String> {
+        modes::launched_in(&self.backend_id, lock(&self.launch).as_ref()).map(str::to_string)
+    }
+
     fn subscribe_info(&self) -> Option<watch::Receiver<DriverInfo>> {
         Some(self.live.subscribe_info())
     }
 
     fn subscribe_unprompted(&self) -> Option<mpsc::UnboundedReceiver<mpsc::Receiver<Update>>> {
         Some(self.live.subscribe_unprompted())
+    }
+    fn subscribe_asides(&self) -> Option<mpsc::UnboundedReceiver<Update>> {
+        Some(self.live.subscribe_asides())
     }
     fn subscribe_subagents(&self) -> Option<mpsc::UnboundedReceiver<SubagentReport>> {
         Some(self.live.subscribe_subagents())

@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, spyOn, test } from "bun:test";
 import type { Root } from "react-dom/client";
 import type { Aside, Persona, RosterEntry, RunningSubagent, ScheduleEntry, SessionInfo, ThreadSummary, TranscriptEvent } from "../src/generated/contract";
-import type { DockState } from "../src/components/Dock";
+type DockState = { open: import("../src/components/Transcript").ThreadRef };
 import type { Wire } from "../src/wire";
 import { installDom } from "./dom";
 
@@ -9,14 +9,14 @@ import { installDom } from "./dom";
 
 // Rendering needs the shell's platform and motion preference, not a live desk.
 Object.assign(globalThis, { window: { matchMedia: () => ({ matches: false }) } });
-const { Dock } = await import("../src/components/Dock");
+const { MenuPageView } = await import("../src/components/MenuPages");
 const { replaceDesks, wireFor } = await import("../src/desks");
 const { rememberFilter } = await import("../src/threadList");
 
 const persona = (id: string, name: string): Persona => ({
 	id, name, goal: "", backendId: "hotline", cwd: `/work/${id}`,
 	mcpPolicy: { mode: "none", serverIds: [] }, skillPolicy: { mode: "none", names: [] },
-	backgroundWork: false, allowedSenders: [], sessionCheckpoints: [], createdAt: 1, updatedAt: 1,
+	backgroundWork: false, sessionCheckpoints: [], createdAt: 1, updatedAt: 1,
 });
 const session = (personaId: string): SessionInfo => ({
 	personaId, state: "idle", contextRestored: false, models: [], modes: [], configs: [], slashCommands: [],
@@ -140,16 +140,22 @@ async function settle() {
 async function dock(roster: RosterEntry[], states: DockState[] = []) {
 	await act(async () => {
 		root.render(
-			<Dock
-				state={{ open: null }}
-				onState={(next) => states.push(next)}
-				onClose={() => {}}
-				onOpenTeammate={() => {}}
-				entry={roster[0] ?? null}
+			<MenuPageView
+				page={{ kind: "threads" }}
+				entry={roster[0]!}
 				roster={roster}
-				width={360}
-				onWidth={() => {}}
-				overlay={false}
+				jobs={[]}
+				models={[]}
+				onPage={() => {}}
+				onBack={() => {}}
+				onSaid={() => {}}
+				onProviders={() => {}}
+				onOpenThread={(open) => states.push({ open })}
+				onOpenTeammateThread={() => {}}
+				onFollowUp={() => {}}
+				onGoToCard={() => {}}
+				onAskLoop={() => {}}
+				onDeleted={() => {}}
 			/>,
 		);
 	});
@@ -219,7 +225,8 @@ const pickKind = async (word: string) => {
 	const item = [...document.querySelectorAll<HTMLButtonElement>('[role="menu"] .menu-item')].find((one) => one.textContent?.startsWith(word))!;
 	await act(async () => item.click());
 };
-const headings = () => [...container.querySelectorAll(".list-group, .list-fold")].map((one) => [...one.children].map((part) => part.textContent));
+/** Each heading's words and count, the rule between them left out. */
+const headings = () => [...container.querySelectorAll(".list-group, .list-fold")].map((one) => [...one.children].filter((part) => !part.classList.contains("spine-rule-line")).map((part) => part.textContent));
 /** The rows under each heading, in order. */
 const sections = () => {
 	const out: Record<string, (string | null)[]> = {};
@@ -236,8 +243,8 @@ const sections = () => {
 describe("task-400 one row shape", () => {
 	test("The pane titled Threads lists work threads, handoffs, subagents, commands, pairs, calls, jobs and notes (asides) as rows of one shape: kind mark, title, one line (state, latest step, or result), time; a live row shows its latest step and a beating dot", async () => {
 		await dock(everyKind());
-		expect(container.querySelector(".dock")?.getAttribute("aria-label")).toBe("Threads");
-		expect(container.querySelector(".band h2")?.textContent).toBe("Threads");
+		expect(container.querySelector(".menu-page")?.getAttribute("aria-label")).toBe("Pork Chop's threads");
+		expect(container.querySelector(".band .menu-back-title")?.textContent).toBe("All threads");
 		// The teammate's own conversation is the window beside the list, not a row.
 		expect(row("dm:pork")).toBeNull();
 		const marks = Object.fromEntries(
@@ -248,7 +255,7 @@ describe("task-400 one row shape", () => {
 			"side:h1": "⇄ Handoff",
 			"run:r-audit": "◆ Helper",
 			"run:r-pre": "$ Command",
-			"pair:lou~pork": "◎ Pair",
+			"pair:lou~pork": "◎ Conversation",
 			"call:c1": "☏ Call",
 			"job:watch": "↻ Job",
 			"note:n1": "✎ Aside",
@@ -311,14 +318,7 @@ describe("task-400 one row shape", () => {
 		expect(row("run:r-map")).not.toBeNull();
 		expect(row("side:s2")).not.toBeNull();
 
-		// The teammate menu has one way in, Threads, counting the new asides; no Noted or Asides item.
-		const { teammateActions } = await import("../src/components/Conversation");
-		const actions = teammateActions({
-			inspectorOpen: false, chapterBusy: false, unseen: 3,
-			onToggleInspector: () => {}, onStartChapter: () => {}, onOpenThreadList: () => {}, onDelete: () => {},
-		});
-		expect(actions.find((one) => one.kind === "item" && one.id === "side-list")).toMatchObject({ text: "Threads", detail: "3 new" });
-		expect(actions.some((one) => one.kind === "item" && (one.text === "Noted" || one.text === "Asides"))).toBe(false);
+		// The menu's way in is its All threads row, counting the new asides (conversation-menu.test.tsx).
 		await act(async () => rememberFilter("pork", "teammates"));
 		expect(chip("From teammates")?.getAttribute("aria-pressed")).toBe("true");
 		// What other teammates sent: the asides they left and the work they handed over.
@@ -341,15 +341,16 @@ describe("task-401 the Active default", () => {
 		// A teammate whose list has never been narrowed opens on Active.
 		await dock(aDay("ada"));
 		expect(chip("Active")?.getAttribute("aria-pressed")).toBe("true");
-		expect(headings().map((one) => one[0])).toEqual(["Needs you", "Live", "New", "Recent", "Earlier and routine · 3"]);
+		expect(headings().map((one) => one[0])).toEqual(["Needs you", "Live", "New", "Recent", "Earlier and routine · 4"]);
 		expect(sections()).toEqual({
 			"Needs you": ["side:w1"],
 			Live: ["run:r-audit", "job:watch"],
 			// Unread, however old: Friday's note too.
 			New: ["note:unread", "note:friday"],
-			Recent: ["pair:lou~ada", "run:r-map"],
+			// A conversation two teammates had before the inbox is Earlier, however recent.
+			Recent: ["run:r-map"],
 			// Folded: the rest wait under one row.
-			"Earlier and routine · 3": [],
+			"Earlier and routine · 4": [],
 		});
 	});
 
@@ -358,21 +359,24 @@ describe("task-401 the Active default", () => {
 		await act(async () => rememberFilter("pork", "active"));
 		const fold = container.querySelector<HTMLButtonElement>(".list-fold")!;
 		expect(fold.getAttribute("aria-expanded")).toBe("false");
-		expect([...fold.children].map((part) => part.textContent)).toEqual(["Earlier and routine · 3", "Show"]);
-		for (const folded of ["run:r-pre", "job:sweep", "side:old"]) expect(row(folded)).toBeNull();
+		// Its words and count, and a chevron in place of a word.
+		expect(fold.firstElementChild?.textContent).toBe("Earlier and routine · 4");
+		expect(fold.lastElementChild?.tagName.toLowerCase()).toBe("svg");
+		for (const folded of ["pair:lou~pork", "run:r-pre", "job:sweep", "side:old"]) expect(row(folded)).toBeNull();
 		await act(async () => fold.click());
 		expect(fold.getAttribute("aria-expanded")).toBe("true");
-		expect(fold.lastElementChild?.textContent).toBe("Hide");
+		expect(fold.lastElementChild?.tagName.toLowerCase()).toBe("svg");
 		// In place: under the fold, newest first, and nothing above it moved.
-		expect(sections()["Earlier and routine · 3"]).toEqual(["run:r-pre", "job:sweep", "side:old"]);
+		expect(sections()["Earlier and routine · 4"]).toEqual(["run:r-pre", "job:sweep", "pair:lou~pork", "side:old"]);
+		expect(parts("pair:lou~pork").title).toBe("Conversation with Lou");
 		expect(parts("run:r-pre").mark).toBe("$");
 		expect(parts("run:r-pre").line).toStartWith("Done · All 8 legs pass · ");
 		expect(sections()["New"]).toEqual(["note:unread", "note:friday"]);
-		expect(sections()["Recent"]).toEqual(["pair:lou~pork", "run:r-map"]);
-		// Under All nothing is folded: routine and read lately are Recent's, the rest Earlier.
+		expect(sections()["Recent"]).toEqual(["run:r-map"]);
+		// Under All nothing is folded: routine and read lately are Recent's, the rest Earlier, with the conversation from before the inbox.
 		await act(async () => chip("All")!.click());
 		expect(container.querySelector(".list-fold")).toBeNull();
-		expect(sections()["Earlier"]).toEqual(["side:old"]);
+		expect(sections()["Earlier"]).toEqual(["pair:lou~pork", "side:old"]);
 		expect(sections()["Recent"]).toContain("run:r-pre");
 	});
 
@@ -404,12 +408,14 @@ describe("task-401 the Active default", () => {
 		expect(parts("side:rest").line).toBe("The list is ready.");
 	});
 
-	test("Counts show only on Needs you and Live", async () => {
+	test("Counts show only on the Needs you and Live chips, said once: the groups under them carry none", async () => {
 		await dock(aDay());
 		await act(async () => rememberFilter("pork", "active"));
-		expect(headings().slice(0, 4)).toEqual([["Needs you", "1"], ["Live", "2"], ["New"], ["Recent"]]);
+		expect(chip("Needs you")?.querySelector(".list-count")?.textContent).toBe("1");
+		expect(chip("Live")?.querySelector(".list-count")?.textContent).toBe("2");
+		expect(headings().slice(0, 4)).toEqual([["Needs you"], ["Live"], ["New"], ["Recent"]]);
 		await act(async () => chip("All")!.click());
-		expect(headings()).toEqual([["Needs you", "1"], ["Live", "2"], ["New"], ["Recent"], ["Earlier"]]);
+		expect(headings()).toEqual([["Needs you"], ["Live"], ["New"], ["Recent"], ["Earlier"]]);
 	});
 });
 
@@ -423,7 +429,7 @@ describe("task-402 filters and search", () => {
 	}
 	const span = (word: string) => [...container.querySelectorAll<HTMLButtonElement>('.list-span [role="tab"]')].find((one) => one.textContent === word);
 
-	test("Chips: Active, All, Needs you, Live, and a Kind menu of Threads, Helpers, Jobs, Calls, Pairs, From teammates. A kind shows every thread of that kind, live and ended, with a Live / Ended switch inside it", async () => {
+	test("Chips: Active, All, Needs you, Live, and a Kind menu of Threads, Helpers, Jobs, Calls, Conversations, From teammates. A kind shows every thread of that kind, live and ended, with a Live / Ended switch inside it", async () => {
 		await dock(aDay());
 		const words = [...container.querySelectorAll(".list-chips button")].map((one) => one.firstChild?.textContent);
 		expect(words).toEqual(["Active", "All", "Needs you", "Live", "Kind"]);
@@ -449,8 +455,8 @@ describe("task-402 filters and search", () => {
 		await pickKind("Jobs");
 		expect(rowIds()).toEqual(["job:watch", "job:sweep"]);
 		await act(async () => span("Ended")!.click());
-		expect(container.textContent).toContain("Nothing here.");
-		await pickKind("Pairs");
+		expect(container.textContent).toContain("Nothing here");
+		await pickKind("Conversations");
 		expect(rowIds()).toEqual([`pair:lou~pork`]);
 		await pickKind("Calls");
 		expect(rowIds()).toEqual([]);
@@ -486,7 +492,7 @@ describe("task-402 filters and search", () => {
 		await type("610 GB");
 		expect(rowIds()).toEqual(["note:friday"]);
 		await type("nothing like this");
-		expect(container.textContent).toContain("No matches.");
+		expect(container.textContent).toContain("No matches");
 		// Escape clears the search, and the list is Active's again.
 		await act(async () => search().dispatchEvent(new dom.KeyboardEvent("keydown", { key: "Escape", bubbles: true }) as unknown as Event));
 		expect(search().value).toBe("");

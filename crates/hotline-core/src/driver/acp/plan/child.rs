@@ -7,13 +7,18 @@
 //! It speaks one JSON value per line both ways. When the conversation is
 //! over its stdin is closed, which is how both CLIs are told to exit; one
 //! still running after a short grace is killed, its whole group with it.
+//!
+//! A CLI that answers one command and exits by itself (`muse usage --json`,
+//! `agy usage --json`) is run with [`output`] or [`Run::run`] instead: no
+//! stdin at all, its stdout read to the end, and it and its group killed
+//! when its time is up.
 
 #[cfg(unix)]
 use super::super::{GROUPS, lock};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines};
 use tokio::process::{Child, ChildStdin, ChildStdout};
 
 /// How long a child has to exit by itself once its stdin is closed.
@@ -48,7 +53,7 @@ impl Probe {
         cwd: &Path,
     ) -> std::io::Result<Self> {
         std::fs::create_dir_all(cwd)?;
-        let mut command = tokio::process::Command::new(binary);
+        let mut command = crate::process::command(binary);
         command
             .args(args)
             .envs(env.iter().cloned())
@@ -138,6 +143,177 @@ impl Drop for Probe {
         if !self.reaped {
             kill_group(self.id);
         }
+    }
+}
+
+/// What `binary` with `args` wrote to stdout before it exited, started in
+/// `cwd` with the desk's environment, then `env`, then `extra` over it, and
+/// each of `remove` taken out of it. Its stdin is nothing and its stderr is
+/// dropped. `None` when it could not be started, wrote more than a line's
+/// worth, or had not exited within `bound`, in which case it is killed with
+/// its group. It is always reaped.
+pub(super) async fn output(
+    binary: &Path,
+    args: &[&str],
+    env: &[(String, String)],
+    extra: &[(&str, &str)],
+    remove: &[&str],
+    cwd: &Path,
+    bound: Duration,
+) -> Option<Vec<u8>> {
+    let run = Run {
+        args,
+        env,
+        extra,
+        remove,
+        cwd,
+        bound,
+        most: LINE_LIMIT,
+        keep_stderr: false,
+    };
+    run.run(binary).await.ok().map(|ran| ran.stdout)
+}
+
+/// How a CLI that answers one command and exits is run ([`Run::run`]).
+pub(in crate::driver::acp) struct Run<'a> {
+    pub args: &'a [&'a str],
+    /// The teammate's launch environment, over the desk's.
+    pub env: &'a [(String, String)],
+    /// Over both.
+    pub extra: &'a [(&'a str, &'a str)],
+    /// Taken out of all three.
+    pub remove: &'a [&'a str],
+    pub cwd: &'a Path,
+    /// How long it has to exit.
+    pub bound: Duration,
+    /// The most it may write to stdout; more is no answer.
+    pub most: usize,
+    /// Whether the start of its stderr is kept, for the desk's log.
+    pub keep_stderr: bool,
+}
+
+/// What a CLI run with [`Run::run`] wrote, and how it exited.
+pub(in crate::driver::acp) struct Ran {
+    pub stdout: Vec<u8>,
+    /// The first [`STDERR_KEPT`] bytes of it, when asked for.
+    pub stderr: Vec<u8>,
+    pub success: bool,
+    pub code: Option<i32>,
+}
+
+/// Why a CLI run with [`Run::run`] gave no answer.
+#[derive(Debug, PartialEq, Eq)]
+pub(in crate::driver::acp) enum Unrun {
+    /// It could not be started.
+    Unstarted,
+    /// It wrote more than it may, or could not be read or reaped.
+    Overlong,
+    /// It had not exited when its time was up, and was killed.
+    Late,
+}
+
+/// How much of a CLI's stderr is kept: enough for a line in the log.
+pub(super) const STDERR_KEPT: usize = 16 * 1024;
+
+impl Run<'_> {
+    /// Runs `binary`: no stdin at all, stdout read to the end (at most
+    /// `most`), and the start of stderr kept when asked. It and its group
+    /// are killed when it has not exited within `bound` or says too much,
+    /// and it is always reaped.
+    pub(in crate::driver::acp) async fn run(&self, binary: &Path) -> Result<Ran, Unrun> {
+        std::fs::create_dir_all(self.cwd).map_err(|_| Unrun::Unstarted)?;
+        let mut command = crate::process::command(binary);
+        command
+            .args(self.args)
+            .envs(self.env.iter().cloned())
+            .envs(self.extra.iter().copied());
+        for name in self.remove {
+            command.env_remove(name);
+        }
+        let stderr = if self.keep_stderr {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        };
+        command
+            .current_dir(self.cwd)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(stderr)
+            .kill_on_drop(true);
+        #[cfg(unix)]
+        command.process_group(0);
+        #[cfg(windows)]
+        crate::process_windows::prepare(&mut command);
+        let mut child = command.spawn().map_err(|_| Unrun::Unstarted)?;
+        let mut group = Group(child.id());
+        #[cfg(unix)]
+        if let Some(id) = group.0 {
+            lock(&GROUPS).push(id as libc::pid_t);
+        }
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let most = self.most;
+        let ran = tokio::time::timeout(self.bound, async {
+            let read_out = async {
+                let mut bytes = Vec::new();
+                stdout?
+                    .take(most as u64 + 1)
+                    .read_to_end(&mut bytes)
+                    .await
+                    .ok()?;
+                (bytes.len() <= most).then_some(bytes)
+            };
+            // Only its start is kept; the pipe is closed after it.
+            let read_err = async {
+                let mut bytes = Vec::new();
+                if let Some(stderr) = stderr {
+                    let _ = stderr
+                        .take(STDERR_KEPT as u64)
+                        .read_to_end(&mut bytes)
+                        .await;
+                }
+                bytes
+            };
+            let (stdout, stderr) = tokio::join!(read_out, read_err);
+            let Some(stdout) = stdout else {
+                return Err(Unrun::Overlong);
+            };
+            let status = child.wait().await.map_err(|_| Unrun::Overlong)?;
+            Ok(Ran {
+                stdout,
+                stderr,
+                success: status.success(),
+                code: status.code(),
+            })
+        })
+        .await;
+        match ran {
+            Ok(Ok(ran)) => {
+                forget(group.0.take());
+                Ok(ran)
+            }
+            failed => {
+                let why = match failed {
+                    Ok(Err(why)) => why,
+                    _ => Unrun::Late,
+                };
+                kill_group(group.0.take());
+                let _ = child.start_kill();
+                let _ = child.wait().await;
+                Err(why)
+            }
+        }
+    }
+}
+
+/// The group of a child [`output`] started, killed if the caller gives up on
+/// it before it is reaped.
+struct Group(Option<u32>);
+
+impl Drop for Group {
+    fn drop(&mut self) {
+        kill_group(self.0.take());
     }
 }
 

@@ -4,7 +4,7 @@ use crate::driver::auth::{Attempt, SignIn, SignInMethod};
 use crate::wire::AuthStatus;
 use tokio_util::sync::CancellationToken;
 
-fn supported(method: &acp::AuthMethod) -> bool {
+pub(super) fn supported(method: &acp::AuthMethod) -> bool {
     match method {
         // Before typed terminal methods, some harnesses put executable login
         // descriptors in metadata. Missing `type` deserializes as Agent, but
@@ -194,14 +194,24 @@ async fn authenticate(
             let launch = lock(&agent.launch)
                 .clone()
                 .ok_or("The harness has no terminal launch configuration.")?;
-            let cwd = lock(&agent.persona)
-                .as_ref()
-                .ok_or("The harness has no workspace.")?
-                .cwd
-                .clone();
+            // The same launch as the session's, so started where the
+            // session's would be: never the teammate's folder for `npx`.
+            let persona = lock(&agent.persona)
+                .clone()
+                .ok_or("The harness has no workspace.")?;
+            let cwd = super::session::start_folder(&agent.root, &launch, &persona)?
+                .to_string_lossy()
+                .into_owned();
             let (tx, rx) = tokio::sync::oneshot::channel();
             let task = tokio::spawn(async move {
-                let result = crate::driver::auth::terminal(launch, cwd, method, attempt).await;
+                let result = crate::driver::auth::terminal(
+                    launch,
+                    cwd,
+                    method,
+                    attempt,
+                    crate::driver::auth::TerminalSize::CARD,
+                )
+                .await;
                 let _ = tx.send(result);
             });
             *lock(&agent.live.terminal_done) = Some(task);

@@ -1,7 +1,7 @@
 import type { CapabilityJob, CapabilityLiveModel, CapabilityModel, CapabilityOptions, CapabilityPick, CapabilityProvider } from "./generated/contract";
 
 /**
- * What Settings › Providers › Use for needs from `capabilities.options`:
+ * What Settings › Providers › Use for and Settings › Voice need from `capabilities.options`:
  * the picker's choices, the writes a pick makes, and the words for the
  * spending line. Kept apart from the component so the rules can be tested
  * without a window.
@@ -163,6 +163,12 @@ function runsOn(job: CapabilityJob): RunsOn | undefined {
 /** The desk's own models' provider, whose models are named family first ("Parakeet TDT 0.6B"). */
 const ON_THE_DESK = "local";
 
+/** Which of the desk's own models a Transcription or Speech job runs on now, if it runs on one. */
+export function deskModelOf(job: CapabilityJob): string | undefined {
+	const now = runsOn(job);
+	return now?.pick.providerId === ON_THE_DESK ? now.model?.id : undefined;
+}
+
 /**
  * The Transcription row's second line: who hears, and what it costs
  * ("Parakeet · free", "Groq · $0.001 a minute"). A model on the desk is
@@ -176,11 +182,20 @@ export function transcriptionLine(job: CapabilityJob): string {
 	return [who, now.provider?.cost].filter((part) => part !== undefined && part !== "").join(" · ");
 }
 
-/** The Speech row's second line: the model through its provider, and what it costs ("Phonon through Ollama · free"). */
+/**
+ * The Speech row's second line: the model through its provider, and what it
+ * costs ("Phonon through Ollama · free"). The desk's own voice is named by
+ * its model alone ("Phonon · free"), as a model on the desk is under Transcription.
+ */
 export function speechLine(job: CapabilityJob): string {
 	const now = runsOn(job);
 	if (now === undefined) return "";
-	const who = now.model === undefined ? now.pick.providerName : `${speechModelName(now.model)} through ${now.pick.providerName}`;
+	const who =
+		now.model === undefined
+			? now.pick.providerName
+			: now.pick.providerId === ON_THE_DESK
+				? speechModelName(now.model)
+				: `${speechModelName(now.model)} through ${now.pick.providerName}`;
 	return [who, now.provider?.cost].filter((part) => part !== undefined && part !== "").join(" · ");
 }
 
@@ -190,7 +205,7 @@ export function speechLine(job: CapabilityJob): string {
  * this computer"); none for a model reached over the network.
  */
 export function whereTag(job: CapabilityJob, deviceName: string | undefined): string | undefined {
-	return runsOn(job)?.provider?.onDevice === true ? `on ${deviceName ?? "the desk"}` : undefined;
+	return runsOn(job)?.provider?.onDevice === true && deviceName !== undefined ? `on ${deviceName}` : undefined;
 }
 
 /** The thinking levels of the model the owner picked; none for Automatic, which stores no level. */
@@ -285,6 +300,22 @@ export function listenForPatch(current: unknown, words: string[]): Record<string
 }
 
 /**
+ * Whether the desk acknowledges, in the teammate's voice, while the teammate thinks on Turn by turn (`acknowledge`):
+ * on unless the owner switched it off, which is the one `false` (the desk reads it the same way).
+ */
+export function acknowledgeOf(voice: unknown): boolean {
+	return !(voice !== null && typeof voice === "object" && !Array.isArray(voice) && (voice as Record<string, unknown>)["acknowledge"] === false);
+}
+
+/** The voice setting with acknowledging on or off, kept as said: off is `false`, never the key taken away, which reads as on. */
+export function acknowledgePatch(current: unknown, on: boolean): Record<string, unknown> {
+	const voice: Record<string, unknown> =
+		current !== null && typeof current === "object" && !Array.isArray(current) ? { ...(current as Record<string, unknown>) } : {};
+	voice["acknowledge"] = on;
+	return voice;
+}
+
+/**
  * Speech a sign-in pays for is listed under an id of its own, so voice can
  * say which it is using, but it comes from that provider's one connection.
  */
@@ -335,21 +366,31 @@ export const TURN_BY_TURN = "turn-by-turn";
  * gives each, with the name it shows while its provider is not connected
  * (the desk's `capabilities.options.live` names the connected ones).
  */
-const LIVE_NAMES: Record<string, string> = { grok: "Grok Voice", "gpt-live": "GPT-Live", openai: "GPT Realtime" };
+const LIVE_NAMES: Record<string, string> = { grok: "Grok Voice", "gpt-live": "GPT-Live", openai: "GPT Realtime", gemini: "Gemini Live" };
+
+/**
+ * A table's entry for `key` only when the table holds it itself: a provider
+ * named `constructor` or `__proto__` is not one of these models.
+ */
+function own(table: Record<string, string>, key: string): string | undefined {
+	return Object.hasOwn(table, key) ? table[key] : undefined;
+}
 
 /** A live model by the name the person knows it by: "GPT-Live" for `gpt-live`. */
 export function liveName(providerId: string): string {
-	return LIVE_NAMES[providerId] ?? providerId;
+	return own(LIVE_NAMES, providerId) ?? providerId;
 }
 
 export type FrontSetting = { provider: string; credential?: string; voices: Record<string, string> };
 
 /**
  * The call model `settings.voice` holds. Without one, Grok Voice fronts
- * calls; `off` offers no calls; `turn-by-turn`, `legacy`, or a model this
- * window does not know, is Turn by turn, as the desk reads it.
+ * calls; `off` offers no calls; `turn-by-turn`, `legacy`, or a model neither
+ * this window nor the desk's `live` list knows, is Turn by turn, as the desk
+ * reads it. A model the desk lists is taken as it is, so a desk newer than
+ * this window can offer a live model this window has no name for.
  */
-export function frontOf(voice: unknown): FrontSetting {
+export function frontOf(voice: unknown, live: CapabilityLiveModel[] = []): FrontSetting {
 	const fallback: FrontSetting = { provider: "grok", voices: {} };
 	if (voice === null || typeof voice !== "object" || Array.isArray(voice)) return fallback;
 	const front = (voice as Record<string, unknown>)["front"];
@@ -362,7 +403,7 @@ export function frontOf(voice: unknown): FrontSetting {
 	const known =
 		typeof provider !== "string" || provider === "grok"
 			? "grok"
-			: provider === OFF || provider in LIVE_NAMES
+			: provider === OFF || Object.hasOwn(LIVE_NAMES, provider) || live.some((one) => one.front === provider)
 				? provider
 				: TURN_BY_TURN;
 	return { provider: known, ...(typeof credential === "string" ? { credential } : {}), voices: named };
@@ -378,7 +419,7 @@ export function frontOf(voice: unknown): FrontSetting {
  * cannot answer.
  */
 export function callFront(voice: unknown, live: CapabilityLiveModel[]): FrontSetting {
-	const front = frontOf(voice);
+	const front = frontOf(voice, live);
 	const chose =
 		voice !== null && typeof voice === "object" && !Array.isArray(voice) && (voice as Record<string, unknown>)["front"] !== undefined;
 	if (chose || live.some((one) => one.front === front.provider)) return front;
@@ -393,26 +434,27 @@ export function callKind(front: FrontSetting): CallKind {
 }
 
 /**
- * The rows of Settings › Calls for each choice: a live model hears and
+ * The rows of Settings › Voice › Calls for each choice: a live model hears and
  * speaks itself, so it has only its voice; Turn by turn has the desk's
- * Transcription and Speech; Off has nothing to set.
+ * Transcription and Speech, and the call assistant's acknowledgement while
+ * the teammate thinks; Off has nothing to set.
  */
 export function callRows(kind: CallKind): string[] {
 	switch (kind) {
 		case "live":
 			return ["Model", "Voice", "Call assistant"];
 		case "turn-by-turn":
-			return ["Model", "Transcription", "Speech", "Call assistant"];
+			return ["Model", "Transcription", "Speech", "Call assistant", "Acknowledge", "Interrupt"];
 		case "off":
 			return ["Model"];
 	}
 }
 
-/** What the Model row says of each choice, and the hint under the group. */
-export const CALL_WORDS: Record<CallKind, { detail: string; hint?: string }> = {
-	live: { detail: "Hears, talks and uses tools in one stream", hint: "Talk over it to interrupt." },
-	"turn-by-turn": { detail: "The teammate answers; the desk transcribes and speaks", hint: "Tap to interrupt." },
-	off: { detail: "No calls, to the desk or a teammate" },
+/** What the Model row says of each choice; how each is interrupted is in the docs (use/voice). */
+export const CALL_WORDS: Record<CallKind, { detail: string }> = {
+	live: { detail: "One realtime model" },
+	"turn-by-turn": { detail: "Listens, answers, then speaks" },
+	off: { detail: "No calls" },
 };
 
 /** A live model's picker id: the model and the login it runs on, `grok|xai`. */
@@ -433,11 +475,11 @@ export function chosenLive(live: CapabilityLiveModel[], front: FrontSetting): Ca
  * as such, so the picker never claims calls run on something they do not.
  */
 export function callModelChoices(live: CapabilityLiveModel[], front: FrontSetting): PickerChoice[] {
-	const choices: PickerChoice[] = live.map((one) => ({ id: liveId(one.front, one.credential), name: one.name, detail: one.providerName, group: "Live" }));
+	const choices: PickerChoice[] = live.map((one) => ({ id: liveId(one.front, one.credential), name: one.name, detail: one.providerName, group: "Realtime" }));
 	if (callKind(front) === "live" && chosenLive(live, front) === undefined) {
-		choices.push({ id: liveId(front.provider, front.credential ?? ""), name: LIVE_NAMES[front.provider] ?? front.provider, detail: "Not connected", group: "Live" });
+		choices.push({ id: liveId(front.provider, front.credential ?? ""), name: liveName(front.provider), detail: "Not connected", group: "Realtime" });
 	}
-	choices.push({ id: TURN_BY_TURN, name: "Turn by turn", detail: "teammate's own model", group: "Turn by turn" });
+	choices.push({ id: TURN_BY_TURN, name: "Hotline Voice", detail: "your models", group: "Hotline" });
 	choices.push({ id: OFF, name: "Off", detail: "No calls", group: "No calls" });
 	return choices;
 }

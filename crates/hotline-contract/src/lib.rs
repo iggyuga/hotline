@@ -9,7 +9,7 @@
 //! them: `cargo test -p hotline-contract` runs the tests `#[ts(export)]`
 //! writes and leaves `ui/src/generated/contract.ts` behind, which the window
 //! re-exports rather than spelling the same shapes a second time. Every
-//! exported type lives here, Remote's, linked desks' and the importer's
+//! exported type lives here, Remote's, linked desks' and backups'
 //! included, because ts-rs starts the file afresh in each test process: a
 //! type exported from another crate would erase these, or be erased. The
 //! workspace's `.cargo/config.toml` is what points ts-rs at that directory
@@ -24,12 +24,15 @@
 //! these types and back out again.
 
 mod asides;
+mod backup;
 mod capture;
 mod command;
 mod computer;
 mod credentials;
 mod harness;
 mod inbound;
+mod inbox;
+mod loops;
 mod payloads;
 mod persona;
 mod remote;
@@ -41,12 +44,15 @@ mod transcript;
 mod views;
 
 pub use asides::*;
+pub use backup::*;
 pub use capture::*;
 pub use command::*;
 pub use computer::*;
 pub use credentials::*;
 pub use harness::*;
 pub use inbound::*;
+pub use inbox::*;
+pub use loops::*;
 pub use payloads::*;
 pub use persona::*;
 pub use remote::*;

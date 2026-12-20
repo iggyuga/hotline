@@ -1,5 +1,7 @@
 import type { ReactNode } from "react";
-import { askKey, useAnswer } from "../answering";
+import { askKey, deskAskKey, useAnswer } from "../answering";
+import { isTeammateAsk } from "../deskAsks";
+import { activeDeskId } from "../desks";
 import type { ThreadId } from "../generated/contract";
 import { answerCard, useThread } from "../tape";
 import type { ListItem } from "../threadList";
@@ -38,6 +40,20 @@ function keysOf(ask: Ask, thread: ThreadId, owner: string, handoff: boolean): Ke
 			const use = (answer: "approve" | "deny") => () => wire.command("secrets.use.answer", { personaId: ask.teammate, useId: ask.useId, answer });
 			return [{ word: "Approve", send: use("approve") }, { word: "Deny", send: use("deny") }];
 		}
+		case "exchange_paused": {
+			const pair = (cmd: "teammates.exchange_resume" | "teammates.exchange_stop") => () => wire.command(cmd, { a: owner, b: ask.withPersonaId });
+			return [
+				{ word: "Keep going", send: pair("teammates.exchange_resume") },
+				{ word: "Stop", send: pair("teammates.exchange_stop") },
+			];
+		}
+		case "quiet_paused": {
+			const quiet = (cmd: "teammate.quiet_resume" | "teammate.quiet_stop") => () => wire.command(cmd, { personaId: owner });
+			return [
+				{ word: "Keep going", send: quiet("teammate.quiet_resume") },
+				{ word: "Stop", send: quiet("teammate.quiet_stop") },
+			];
+		}
 		case "credential_ask":
 		case "cookie_ask":
 			return [];
@@ -51,12 +67,12 @@ function keysOf(ask: Ask, thread: ThreadId, owner: string, handoff: boolean): Ke
  * are one answer. A card that takes more than a key, or one not read yet,
  * has Open, which opens the thread where it is answered.
  */
-export function NeedsYouRow({ item, row, onOpen }: { item: ListItem; row(line?: string): ReactNode; onOpen(open: ThreadRef): void }) {
+export function NeedsYouRow({ item, ownerName, row, onOpen }: { item: ListItem; ownerName: string; row(line?: string): ReactNode; onOpen(open: ThreadRef): void }) {
 	const { events, loaded } = useThread(item.thread ?? null);
 	const ask = openAsks(events)[0];
 	return (
 		<div className="list-needs">
-			{row(ask === undefined ? undefined : askLine(ask))}
+			{row(ask === undefined ? undefined : askLine(ask, ownerName))}
 			{loaded && (
 				<div className="list-keys">
 					{ask === undefined || item.thread === undefined ? (
@@ -71,7 +87,8 @@ export function NeedsYouRow({ item, row, onOpen }: { item: ListItem; row(line?: 
 }
 
 function CardKeys({ ask, item, thread, onOpen }: { ask: Ask; item: ListItem; thread: ThreadId; onOpen(open: ThreadRef): void }) {
-	const { answering, failure, answer } = useAnswer(askKey(ask), false);
+	// A teammate's ask is one desk's: its answering state is kept under its desk too, as the Needs you line keeps it.
+	const { answering, failure, answer } = useAnswer(isTeammateAsk(ask) ? deskAskKey(activeDeskId() ?? "", ask) : askKey(ask), false);
 	const keys = keysOf(ask, thread, item.owner ?? "", item.kind === "handoff");
 	if (keys.length === 0) return <OpenKey item={item} onOpen={onOpen} />;
 	return (

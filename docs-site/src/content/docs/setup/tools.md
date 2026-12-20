@@ -16,7 +16,7 @@ conversation:
 | Tool | What it does |
 | --- | --- |
 | `request_human` | Asks you for something only a person can do, as a **Needs you** card. It does not wait: your answer arrives later as a message. |
-| `message_teammate`, `list_teammates` | Asks a colleague a question or hands it work, and sees who is idle, working or waiting. The first contact waits for you to allow the pair, except from a Hotline Agent teammate with **Whole machine**. See [Teammates working together](/docs/use/teammates-together/). |
+| `send`, `read_inbox`, `update_inbox`, `list_teammates` | Puts an item in a colleague's inbox, reads and sorts its own, and sees who is idle, working or waiting. A request to a colleague with more access (a Hotline Agent teammate with **Whole machine**, from one without), or to one that runs on another agent, from a teammate without **Whole machine**, waits for you to allow it. See [Teammates working together](/docs/use/teammates-together/). |
 | `send_file` | Sends you a file in the conversation: a report, a chart, a screenshot of its computer. Pictures up to 2000 pixels, other files up to 25 MB. |
 | `react` | Puts an emoji on your last message instead of a reply. |
 | `open_link` | Opens a link in your own browser when you ask for it — your default, or the one you name ("open it in Brave") — only while you are at the desktop app. What a teammate opens to work on goes in its own browser. |
@@ -45,7 +45,7 @@ Tools from elsewhere reach a teammate through the
 once, to the room, under **Settings → Tools → MCP servers**, and granted per
 teammate. A server **Runs**:
 
-- **On this computer**: a program Hotline starts and speaks to over stdio.
+- **As a command**: a program the desk starts and speaks to over stdio.
   Give it the command and any **Environment** variables it needs, one
   `NAME=value` per line, kept in the keychain.
 - **At a URL**: a server that speaks streamable HTTP. **Signs in** is one of:
@@ -87,7 +87,7 @@ Agent Skills format other agents read too.
 
 - **Your skills**: the skills in `~/.agents/skills`, the folder other agents
   on this machine read, or a folder you choose with **Change**. Switch each
-  one on to offer it to teammates, or **Offer all**. Edits there reach a
+  one on to offer it to teammates, or **Make all available**. Edits there reach a
   teammate at its next start.
 - **From other folders**: a skill from anywhere else. **Add a skill folder**
   copies it into Hotline's data directory.

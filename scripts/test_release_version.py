@@ -1,4 +1,5 @@
 from pathlib import Path
+import re
 import subprocess
 import sys
 import tempfile
@@ -24,19 +25,11 @@ class ReleaseVersionTests(unittest.TestCase):
                    "0.49.1", "0.50.0-beta.1", "1.0.0"]
         self.assertEqual(sorted(reversed(ordered), key=lambda version: parse(version).order), ordered)
 
-    def test_a_beta_is_written_so_each_package_format_sorts_it_before_its_final(self):
-        beta = parse("0.49.0-beta.2")
-        self.assertEqual(beta.deb_version, "0.49.0~beta.2")
-        self.assertEqual(beta.rpm_release, "0.beta.2")
-        final = parse("0.49.0")
-        self.assertEqual(final.deb_version, "0.49.0")
-        self.assertEqual(final.rpm_release, "1")
-
     def test_the_step_outputs_name_the_version_and_its_package_forms(self):
         run = lambda *args: subprocess.run([sys.executable, str(ROOT / "scripts" / "release_version.py"), *args],
                                            capture_output=True, text=True)
-        self.assertEqual(run("0.49.0-beta.1").stdout,
-                         "version=0.49.0-beta.1\nbase=0.49.0\nbeta=true\ndeb_version=0.49.0~beta.1\nrpm_release=0.beta.1\n")
+        self.assertEqual(run("0.49.0-beta.2").stdout,
+                         "version=0.49.0-beta.2\nbase=0.49.0\nbeta=true\ndeb_version=0.49.0~beta.2\nrpm_release=0.beta.2\n")
         self.assertEqual(run("0.49.0").stdout,
                          "version=0.49.0\nbase=0.49.0\nbeta=false\ndeb_version=0.49.0\nrpm_release=1\n")
         refused = run("0.49.0-rc.1")
@@ -52,13 +45,24 @@ class ReleaseVersionTests(unittest.TestCase):
             tauri = (ROOT / "crates" / "hotline-app" / "tauri.conf.json").read_text()
             (root / "Cargo.toml").write_text(cargo)
             (root / "crates" / "hotline-app" / "tauri.conf.json").write_text(tauri)
+            (root / "site" / "public").mkdir(parents=True)
+            page = (ROOT / "site" / "public" / "index.html").read_text()
+            (root / "site" / "public" / "index.html").write_text(page)
             write(root, parse("9.8.7-beta.6"))
+            # A beta is not the latest release, so the homepage keeps the final it names.
+            self.assertEqual((root / "site" / "public" / "index.html").read_text(), page)
             current = parse_current(cargo)
             self.assertEqual((root / "Cargo.toml").read_text(),
                              cargo.replace(f'version = "{current}"', 'version = "9.8.7-beta.6"', 1))
             self.assertEqual((root / "crates" / "hotline-app" / "tauri.conf.json").read_text(),
                              tauri.replace(f'"version": "{current}"', '"version": "9.8.7-beta.6"', 1))
             self.assertIn('rust-version = "', (root / "Cargo.toml").read_text())
+            # A final is the version the homepage shows wherever it shows one, and its script is left alone.
+            write(root, parse("9.8.7"))
+            shown = (root / "site" / "public" / "index.html").read_text()
+            self.assertEqual(shown.count("<span data-version>9.8.7</span>"), page.count("<span data-version>") - 1)
+            self.assertEqual(shown, re.sub(r"(<span data-version>)[0-9][^<]*", r"\g<1>9.8.7", page))
+            self.assertIn("<span data-version>${", shown)
             (root / "Cargo.toml").write_text("[package]\nname = \"other\"\n")
             with self.assertRaisesRegex(ValueError, "no version to set"):
                 write(root, parse("9.8.7"))

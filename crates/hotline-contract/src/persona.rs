@@ -23,6 +23,30 @@ pub struct Avatar {
     pub by: AvatarBy,
     /// When the picture was set, as an ISO timestamp.
     pub updated_at: String,
+    /// What the picture was drawn from, when it is a face the desk drew;
+    /// absent for a picture from a file or an image provider, and on a
+    /// record older than faces.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub recipe: Option<AvatarRecipe>,
+    /// Other pictures of the same face, each kept beside it under the
+    /// SHA-256 of its own PNG and read with `avatar.read` like the picture.
+    /// Absent for a picture that is not a face from a style with poses, and
+    /// on a record older than poses.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub poses: Option<AvatarPoses>,
+}
+
+/// The poses a face drawn from a recipe is kept in besides itself, by hash.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts")]
+pub struct AvatarPoses {
+    /// The same face with its eyes shut, at the same size, framing and
+    /// ground: a window shows it for a moment, again and again, while the
+    /// teammate is working, so the face blinks.
+    pub shut: String,
 }
 
 /// Who chose the picture. A teammate does not replace one the person chose.
@@ -95,6 +119,39 @@ pub struct Look {
     pub updated_at: String,
 }
 
+/// A face drawn on the desk from one of DiceBear's styles: what the kept
+/// PNG is a rendering of. Every part and colour is the one drawn, resolved
+/// when it was made, so the face does not change when the crate's way of
+/// filling them from the seed does; the seed still places the small offsets
+/// some styles give a part.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts")]
+pub struct AvatarRecipe {
+    /// The DiceBear style's id, such as `sprouts` or `pixelbot`.
+    pub style: String,
+    /// Each of the style's parts by its name: the variant drawn, or `null`
+    /// for one left out.
+    #[ts(type = "Record<string, string | null>")]
+    pub parts: std::collections::BTreeMap<String, Option<String>>,
+    /// Each of the style's colour slots by its name, as `#rrggbb`.
+    #[ts(type = "Record<string, string>")]
+    pub colors: std::collections::BTreeMap<String, String>,
+    pub seed: String,
+    /// Who chose it: the desk, seeded at setup, or the teammate.
+    pub made_by: FaceMaker,
+}
+
+/// Who put a face's recipe together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "lowercase")]
+#[ts(export, export_to = "contract.ts")]
+pub enum FaceMaker {
+    /// Seeded by the desk at setup.
+    Desk,
+    Teammate,
+}
+
 // ---------------------------------------------------------------------------
 // Teammates
 // ---------------------------------------------------------------------------
@@ -145,8 +202,30 @@ pub struct Persona {
     /// face (decision-43); `grey` is grey by choice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bubble: Option<String>,
+    /// What the face setup draws for this teammate is seeded from, in place
+    /// of its id: the seed `avatar.preview` showed before `persona.create`,
+    /// so the teammate gets the face the person saw. Set only by a draft,
+    /// never by `persona.update`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub face_seed: Option<String>,
     pub backend_id: String,
     pub cwd: String,
+    /// Which directory `cwd` was when the person chose it: `<volume>:<inode>`,
+    /// the volume named so it outlives a restart where the system keeps a
+    /// name for it (macOS `uuid:<volume UUID>`; Linux `fsid:` on ext4,
+    /// otherwise `dev:<st_dev>`; Windows the volume serial and file
+    /// index; `crates/hotline-tools/src/identity.rs`). Set by the desk when `cwd` is
+    /// set, or at a teammate's first start under workspace reach when the
+    /// record has none and no confined teammate could have replaced the
+    /// folder or one above it. A record in a form that does not outlive a
+    /// restart (a 0.50 beta's `dev:ino`) is rewritten at a start that finds
+    /// the same inode where no teammate could have put another directory.
+    /// Under workspace reach every holder of the workspace compares the
+    /// directory it actually opened with this and refuses another. Never
+    /// taken from a client. Absent on a record whose folder is not made yet,
+    /// or not bound yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cwd_identity: Option<String>,
     /// How far Hotline Agent's tools reach. Absent means the working directory.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reach: Option<Reach>,
@@ -207,10 +286,6 @@ pub struct Persona {
     /// depend on this grant. Absent means off, including for older records.
     #[serde(default)]
     pub background_work: bool,
-    /// Stable ids of teammates this teammate accepts work requests from.
-    /// Missing on older records means no permanent collaboration grants.
-    #[serde(default)]
-    pub allowed_senders: Vec<String>,
     /// Absent means inherit the desk's web search entirely.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub web_search_policy: Option<WebSearchPolicy>,
@@ -230,6 +305,11 @@ pub struct Persona {
     /// reads them from there.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub secrets: Option<Vec<String>>,
+    /// The same grants with how each is given: readable, or protected, and
+    /// where. `secrets` is still written in step, for a client from before
+    /// these; a name there with no entry here is a protected grant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_grants: Option<Vec<SecretGrant>>,
     /// The voice this teammate speaks in on a direct call, as picked from the
     /// desk's speaking model. It applies only while the desk still speaks
     /// with that provider and model; otherwise the desk's own voice is used.
@@ -250,7 +330,66 @@ pub struct Persona {
     pub updated_at: i64,
 }
 
+/// `allowedSenders` as every client is served it on a teammate: `[]`,
+/// always. The list it was is gone: who may hand a teammate work unasked is
+/// the person's Always ([`AlwaysGrant`], on the roster row), never a list a
+/// client reads or writes. The phone before 0.51 reads `.length` on the key
+/// unguarded, so it is served empty until the phone's minimum version has
+/// moved off it, which that phone shows as "None" with no Revoke row. Read
+/// from a client or an old record, whatever it held is let go; no stored
+/// record carries it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NoSenders;
+
+impl Serialize for NoSenders {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeSeq;
+        serializer.serialize_seq(Some(0))?.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for NoSenders {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        serde::de::IgnoredAny::deserialize(deserializer)?;
+        Ok(Self)
+    }
+}
+
+/// A teammate as a client is served it: the record, and `allowedSenders`
+/// empty ([`NoSenders`]).
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Served<'a> {
+    #[serde(flatten)]
+    persona: &'a Persona,
+    allowed_senders: NoSenders,
+}
+
+/// Serializes a teammate as a client is served it ([`Persona::served`]),
+/// for a field that holds one.
+pub fn serve_persona<S: serde::Serializer>(
+    persona: &Persona,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    Served {
+        persona,
+        allowed_senders: NoSenders,
+    }
+    .serialize(serializer)
+}
+
 impl Persona {
+    /// The teammate as a client is served it: the record with
+    /// `allowedSenders: []` ([`NoSenders`]). What the room stores is the
+    /// record alone.
+    pub fn served(&self) -> serde_json::Value {
+        serde_json::to_value(Served {
+            persona: self,
+            allowed_senders: NoSenders,
+        })
+        .expect("a teammate serializes as an object")
+    }
+
     /// The teammate a room record holds. A record written before secrets
     /// were the teammate's own carries them as `computer.secrets`; they were
     /// always this teammate's grant, so they are read as its `secrets`, and
@@ -258,6 +397,14 @@ impl Persona {
     /// `secrets` keeps its own.
     pub fn from_record(record: &serde_json::Value) -> serde_json::Result<Self> {
         let mut persona = Self::deserialize(record)?;
+        // A record written before Cursor became Grok Build, or by a client
+        // that still says `cursor`, is a Grok Build teammate.
+        if let Some((_, now)) = RENAMED_BACKENDS
+            .iter()
+            .find(|(was, _)| *was == persona.backend_id)
+        {
+            persona.backend_id = (*now).to_string();
+        }
         if persona.secrets.is_none()
             && let Some(names) = record.pointer("/computer/secrets")
         {
@@ -265,7 +412,35 @@ impl Persona {
         }
         Ok(persona)
     }
+
+    /// Every grant this teammate holds: each name in `secrets`, with its
+    /// entry in `secretGrants`, or protected and on its computer when it
+    /// has none, as a login or passkey the desk ticked by itself does.
+    pub fn grants(&self) -> Vec<SecretGrant> {
+        let entries = self.secret_grants.as_deref().unwrap_or_default();
+        self.secrets
+            .iter()
+            .flatten()
+            .map(|name| {
+                entries
+                    .iter()
+                    .find(|grant| grant.name == *name)
+                    .cloned()
+                    .unwrap_or_else(|| SecretGrant {
+                        name: name.clone(),
+                        readable: false,
+                        on: None,
+                    })
+            })
+            .collect()
+    }
 }
+
+/// Backend ids that were renamed, `(was, is)`. Cursor became Grok Build on
+/// 2026-11-30 and its CLI merged into Grok Build's; `hotline-store` rewrites
+/// stored records once, and a record read before or after is read as the new
+/// id here.
+pub const RENAMED_BACKENDS: &[(&str, &str)] = &[("cursor", "grok-build")];
 
 /// The linked desktop a teammate lives on.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
@@ -314,6 +489,15 @@ pub struct FolderGrant {
     /// Absent is false: a grant is read-only unless the person said more.
     #[serde(default)]
     pub writable: bool,
+    /// Which directory it was when granted, in the form of
+    /// [`Persona::cwd_identity`], set by the desk with the grant, or at the
+    /// teammate's next start for an older grant no confined teammate could
+    /// have replaced, and rewritten there as `cwd_identity` is. A folder
+    /// that opens as another directory is left out. Never taken from a
+    /// client.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub identity: Option<String>,
 }
 
 /// Inherit everything, inherit nothing, or name what is inherited. `Some` is
@@ -540,4 +724,76 @@ pub struct PersonaDraft {
     /// is off, as on the pane.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub background_work: Option<bool>,
+    /// The seed of the face `avatar.preview` showed: the teammate's face is
+    /// drawn from it, in its bubble colour, rather than from its id. Up to 64
+    /// letters, digits, `-` and `_`. Absent is the id, as before.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub face_seed: Option<String>,
+}
+
+// ---------------------------------------------------------------------------
+// Always: the person's standing consent to hand a teammate work
+// ---------------------------------------------------------------------------
+
+/// One sender's Always for a receiver, as the receiver's roster row lists
+/// it: who may hand it work without the person's card, the footings that
+/// covers, and whether the receiver stands on one of them now. A footing is
+/// where the receiver stands: its agent's id, or `hotline` and
+/// `hotline+machine` for Hotline Agent with Whole machine off and on. Taken
+/// away only by `collaboration.revoke`, or by deleting either teammate or
+/// unlinking the sender's desk.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts")]
+pub struct AlwaysGrant {
+    /// The sender's id: a teammate of this desk, or of a linked desk by its
+    /// qualified id.
+    pub from: String,
+    /// The receiver's footings the person said Always on, oldest first.
+    pub footings: Vec<String>,
+    /// The receiver stands on one of `footings` now, so the sender hands it
+    /// work unasked. False is a suspended Always: the next request asks once.
+    pub in_force: bool,
+}
+
+/// What a teammate's access grew by, in a change the person made in its
+/// settings.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts")]
+pub enum AccessGrowth {
+    Workspace,
+    Folder,
+    Computer,
+    Secret,
+    McpServer,
+}
+
+/// A change that grew what a teammate reaches while senders hand it work
+/// under an Always in force: the person is told in one line who those
+/// senders are, since that work now reaches what was added.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts")]
+pub struct AlwaysTold {
+    /// The senders' ids, as the receiver's `always` lists them.
+    pub senders: Vec<String>,
+    pub grew: AccessGrowth,
+}
+
+/// `persona.update`'s answer: the record as written, and what the person is
+/// told of it when it grew access that senders' standing Always now reaches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts")]
+pub struct PersonaSaved {
+    #[serde(flatten)]
+    pub persona: Persona,
+    /// `[]`, always ([`NoSenders`]).
+    #[serde(default)]
+    #[ts(type = "[]")]
+    pub allowed_senders: NoSenders,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub told: Option<AlwaysTold>,
 }

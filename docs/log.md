@@ -97,10 +97,6 @@ said anything yet; listing threads reads the sidecars, not the streams.
 A pair is not offered to the search index yet: the index is over what
 teammates say to the user, and what is said in their own threads.
 
-Import copies a thread whose key names at least one teammate in this
-room — sidecar and stream, byte for byte. A thread that already exists
-here is left alone. A thread whose sides are both strangers is skipped.
-
 A label for a side the roster cannot resolve is written onto an existing
 sidecar. No sidecar, no invented one.
 
@@ -172,12 +168,74 @@ a person open a newer build's data with an older one and go back. An
 `exchange_pair` record is rewritten with the fields this build does not
 know kept as they were, on the pair and on each request in it, and a
 request this build cannot read, or that carries such a field, is written
-back whole in its place and never moved (`session/exchanges/newer.rs`);
-a pair record it cannot read at all is never replaced.
+back whole in its place and never moved (`session/exchanges/newer.rs`).
+The field an older build wrote that this one no longer reads
+(`crossing`) is not such a field: a request with only that is read, moved
+and written back without it. The handoff a follow-up from before the inbox
+continues (`continues`) is read, and written back as it was. A pair record this build
+cannot read at all is never replaced, and nothing passes between its two
+teammates here: an item between them, the person's Stop of them, and a
+taken item's work are refused, saying a newer Hotline saved their
+messages.
+
+The person's Always for one teammate to hand another work is a
+`collaboration_informed` record, `{"kind": "collaboration_informed", "id":
+"collaboration:<from>:<to>", "from", "to", "footings": [..]}`, the footings
+being where the receiver stood each time the person said Always: an agent's
+id, or `hotline` and `hotline+machine` for Hotline Agent with Whole machine
+off and on. A footing this build does not know, or one in a shape it cannot
+read, is never in force here, and a grant or a Revoke rewrites the record
+from the line found, so it and any field a newer build added stay. Revoke,
+a deleted teammate and an unlinked desk write it `deleted: true`. A record
+from before footings (0.50) is settled once as the room opens
+(`session/consent.rs`, `upgrade`), and 0.50 reads one this build wrote as no
+standing grant, since the teammate's `allowedSenders` it also needed is
+never written now.
+
+A teammate held at its hourly limit on quiet turns has a `quiet_limit`
+record, `{"kind": "quiet_limit", "id": "quiet-limit:<personaId>",
+"teammate", "held"}`, `held` being `paused` or `stopped` and null once the
+person has let it go on (`session/inbox/limit.rs`). The id is never a
+teammate's own, since the stream folds by id alone. It is rewritten from the
+line found, so a field a newer build added stays, and a `held` this build
+does not know holds the teammate as a pause does until the person answers.
+
+An inbox item (`inbox_item` on a teammate's `inbox/<id>.jsonl`) is held to
+the same rule. From 0.51 an item that crossed a link to this desk carries
+`farId`, the sending desk's id for it (never a key here), and `farTold`, the
+last of its fates that desk was told (`in`, `held`, `declined`, `dropped`,
+`closed`, `expired`, `stopped`); what this desk keeps of the items its
+teammates sent to a teammate on a linked desk is the same line on
+`inbox/<deskId>@<personaId>.jsonl`, with `crossing` (`waiting`, `held`,
+`in`) while it is open. A 0.50 build keeps all three as fields it does not
+know, and never opens a file whose name has an `@`. A `desk_link` record
+carries `paused: true` while the person has turned off taking items from
+that desk; absent, it takes them. One that carries a field this build does not know, on the
+item or on a receipt, is read and moved as any other, and every rewrite
+keeps that field as it was found (`InboxItem::newer`), and so is a field it
+wrote inside a thread the item names (`fromThread`, `about`, `work`) while
+the item still names that thread (`InboxItem::nested`): a turn offering it,
+the notice a busy receiver is handed, reading it, each sort, an answer, a
+take and its letting go when the work cannot be queued, a work thread's
+start and result, the person's Stop of that work, its sender being told,
+the person's card, expiry and the pick-up. One this
+build cannot read at all, in a state or with an outcome (or any other
+value) it does not know, is never rewritten, expired, woken or swept:
+`read_inbox` lists it with its state and outcome as written, among the open
+items or, when its state is `closed`, the closed ones, and among its
+sender's sent ones; reading it with its id shows its words without marking
+it seen; and a sort or a reply that names it is refused, saying a newer
+Hotline saved it (`hotline_store::inbox::newer_of`). The window's inbox
+pane lists it as a plain row that says a newer version saved it. A closed
+item this build can read is removed once it has been kept the room's
+`inboxKeepDays`; one it cannot read never is. As the desk opens each inbox
+stream is written again with each item's latest line, a line this build
+cannot read kept byte for byte (`Log::tidy`).
 
 A setting nobody has set is the default: `defaultBackendId` is `"hotline"`
-(Hotline Agent), `chapterIdleHours` is `8`, `linkPreviews` is `true`, and
-`mcpServers` is an empty list.
+(Hotline Agent), `chapterIdleHours` is `8`, `inboxKeepDays` (how many days
+a closed message between teammates is kept) is `30`, `linkPreviews` is
+`true`, and `mcpServers` is an empty list.
 
 ### `persona`
 
@@ -268,7 +326,10 @@ sentence), `until` (milliseconds since epoch) and `times` (firings left).
 The core adds `lastPost` (`{at, text}`, what the job last posted to the
 chat), `skipped` (`{slot, at}`, a loop's latest run skipped for starting
 over two hours after its time: when it was due and when it was skipped,
-cleared when the loop next runs)
+cleared when the loop next runs), `awaiting` (the ids of the teammates its
+last run waits on for a reply to what it sent, cleared when it ends),
+`fromItem` (the inbox item whose quiet turn made it, on a job a teammate
+made in a turn one item woke)
 and, once the job has fired its last or been cancelled, `endedAt`: an
 ended job is written again rather than tombstoned, because its thread stays
 readable. Every one of these is optional, so a job written before them reads
@@ -277,12 +338,22 @@ The clock that fires these is [sessions.md](sessions.md#the-scheduler);
 each job's firings are turns on its thread, `jobs/<id>.jsonl`, headed by the
 thread's link.
 
-Import reads the previous edition's `schedules.json` and appends each job
-for a teammate in this room as a `schedule` event, the same shape
-`schedule.create` writes. That file's `everyMs` is this event's `every`;
-a one-shot that never carried `when` uses `nextAt` for both. A job
-already present by id is left alone. A job whose teammate is not here
-is skipped.
+## Open loops
+
+A teammate's open loops are `open_loop` lines on its own
+`loops/<personaId>.jsonl` (`StreamId::Loops`), read by
+`crates/hotline-store/src/loops.rs`. Each line is the whole `OpenLoop`
+([wire.md](wire.md#open-loops)) with `kind` and a `ts` (when it closed,
+else when it was last changed), written again under its id each time its
+state or summary moves, so the fold is each loop as it stands. Only the core
+writes it, under the room's loops lock (`session/loops.rs`). A line in a
+state this build does not know is no loop here and is never rewritten; a
+field it does not know is kept on every rewrite (`OpenLoop::newer`).
+
+Every change appends the whole loop again, and the stream is read whole on
+each turn's index and each minute's sweep, so as the desk opens each loops
+stream is written again with each loop's latest line, a line this build
+cannot read kept byte for byte (`Log::tidy`), as the inbox's is.
 
 ## Startup settle
 
@@ -295,8 +366,8 @@ with `status: "expired"`. A `subagent` line still `running` belongs to a
 run that died with that process, so it is superseded with `status:
 "cancelled"` on the tape and at the head of the run's own stream. Then the
 tape is compacted and the search index
-is synced, because the fold just rewrote files and a tape written by the
-importer or the previous edition has never been indexed here at all. The idle
+is synced, because the fold just rewrote files and a tape a restore put in
+place has never been indexed here at all. The idle
 chapter sweep and the scheduler's clock start on the same open; those are
 [sessions.md](sessions.md).
 
@@ -393,7 +464,9 @@ chapters when nothing is typed; `search.thread` stays on the wire) offers only
 the tape's lines, because a hit must open; the agent's `search_thread` offers both. Chapters —
 title, note, tags — answer "what was that thing we did in June". Chapter
 hits come first. Each word becomes a quoted prefix term; the words are
-ANDed, then ORed if nothing matched.
+ANDed, then ORed if nothing matched. A teammate's open loops are indexed as
+lines of its own (`loop:<id>`), by key and summary, so an archived one is
+still found.
 
 The wire that subscribes to these streams is [wire.md](wire.md). What a
 session writes onto a tape is [sessions.md](sessions.md).

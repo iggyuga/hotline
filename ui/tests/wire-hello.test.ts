@@ -136,3 +136,35 @@ test("roster catalog patches are retained per subscription and snapshots replace
 	expect(rows.at(-1)!["session"]).toEqual({ models, slashCommands });
 	wire.close();
 });
+
+test("a view sent whole, an inbox, is handed on as the one object it is, each time it comes", async () => {
+	const { wire, socket, hello } = dial();
+	await socket.answer({ id: hello["id"], ok: true, result: { capabilities: ["threads2"] } });
+	const views: unknown[] = [];
+	wire.subscribe({ inbox: "juno" }, { snapshot: (view) => views.push(view), event: () => {} });
+	const sub = socket.sent.at(-1)!["id"];
+	const view = { personaId: "juno", open: [], closed: [], sent: [], unread: 0 };
+	await socket.answer({ sub, snapshot: view });
+	await socket.answer({ sub, snapshot: { ...view, unread: 2 } });
+	expect(views).toEqual([view, { ...view, unread: 2 }]);
+	wire.close();
+});
+
+describe("what says the window needs a newer core", () => {
+	test("only a core's own answer: a hello turned down because the desk is unreachable, or dropped, is a connection that did not come up", async () => {
+		for (const error of ["The desk is unreachable. Try again when it reconnects.", "The desk disconnected. This action may have completed; check before trying again."]) {
+			FakeSocket.all = [];
+			const { wire, states, socket, hello } = dial();
+			await socket.answer({ id: hello["id"], ok: false, error });
+			expect(states).not.toContain("outdated");
+			expect(states.at(-1)).toBe("closed");
+			wire.close();
+		}
+		// A core from before the hello, in its own words.
+		FakeSocket.all = [];
+		const { wire, states, socket, hello } = dial();
+		await socket.answer({ id: hello["id"], ok: false, error: "This room cannot read that command: unknown variant `client.hello`, expected one of `ping`, `room.subscribe`." });
+		expect(states.at(-1)).toBe("outdated");
+		wire.close();
+	});
+});

@@ -63,7 +63,6 @@ use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::future::Future;
 use std::time::Duration;
-use tokio::process::Command;
 
 /// How long a server may take to finish the handshake and list its tools
 /// before the row is absent rather than the session hanging.
@@ -466,6 +465,9 @@ async fn connect_one<S: CredentialStore + Clone + 'static>(
     ),
     String,
 > {
+    if hotline_room::mcp_servers::reserved_name(&server.name) {
+        return Err(hotline_room::mcp_servers::RESERVED_NAME.to_string());
+    }
     let vaulted = vaulted?;
     if matches!(
         &server.transport,
@@ -503,14 +505,16 @@ async fn connect_one<S: CredentialStore + Clone + 'static>(
             Ok((client, listed, None))
         }
         McpTransport::Stdio { command, args, env } => {
-            let transport = TokioChildProcess::new(Command::new(command).configure(|cmd| {
-                cmd.args(args);
-                cmd.envs(env);
-                #[cfg(windows)]
-                hotline_support::process_windows::prepare(cmd);
-                #[cfg(unix)]
-                cmd.process_group(0);
-            }))
+            let transport = TokioChildProcess::new(
+                hotline_support::process::command(command).configure(|cmd| {
+                    cmd.args(args);
+                    cmd.envs(env);
+                    #[cfg(windows)]
+                    hotline_support::process_windows::prepare(cmd);
+                    #[cfg(unix)]
+                    cmd.process_group(0);
+                }),
+            )
             .map_err(|error| {
                 format!(
                     "{} ({}) could not be started: {error}",
@@ -623,6 +627,16 @@ fn http_transport(
 }
 
 fn parse_server(value: &Value) -> Option<McpServer> {
+    let mut server = parse_entry(value)?;
+    // Hotline's own server's name, from a settings file, a backup or an older
+    // build, is refused whoever reads it.
+    if hotline_room::mcp_servers::reserved_name(&server.name) {
+        server.refuse = Some(hotline_room::mcp_servers::RESERVED_NAME.to_string());
+    }
+    Some(server)
+}
+
+fn parse_entry(value: &Value) -> Option<McpServer> {
     let object = value.as_object()?;
     let id = object.get("id")?.as_str()?.to_string();
     let name = object.get("name")?.as_str()?.to_string();

@@ -22,10 +22,18 @@
 //! Closing the window hides it; the tray is how the person gets it back and
 //! how they actually quit, because the room keeps working either way.
 
+// Tests start processes freely: the console-window rule (clippy.toml) is for
+// what the app starts, and a test never runs in it.
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests start processes freely")
+)]
+
 mod lights;
 #[cfg(target_os = "macos")]
 mod notify;
 
+mod backup;
 mod browser;
 mod chat_window;
 mod desks;
@@ -33,6 +41,10 @@ mod files;
 mod instance;
 mod laptop;
 #[cfg(target_os = "linux")]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Linux only: no console window to keep off"
+)]
 mod linux_package;
 mod speech;
 mod transfer;
@@ -40,6 +52,10 @@ mod updater;
 
 // Public so `tests/shell_path.rs` can run `restore` in a fresh process.
 #[cfg(unix)]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Unix only: no console window to keep off"
+)]
 pub mod shell_path;
 
 use hotline_core::boot::boot;
@@ -276,18 +292,16 @@ pub(crate) fn desk_window(
             if matches!(payload.event(), PageLoadEvent::Finished) {
                 shown.call_once(|| {
                     let _ = window.show();
-                    #[cfg(target_os = "macos")]
-                    lights::seat_shown(&window);
                 });
             }
         })
         .initialization_script(&script);
-    // Overlay puts the traffic lights on the page; the desk seats
-    // them on the top strip's centre line itself (lights.rs). A
-    // click into an inactive window lands on what it hit, the way
-    // Finder's does, rather than only waking the window. Elsewhere
-    // the system frame is dropped and the page draws its own strip
-    // and controls.
+    // Overlay puts the traffic lights on the page; an empty compact
+    // toolbar has AppKit keep them on the top strip's centre line
+    // (lights.rs). A click into an inactive window lands on what it
+    // hit, the way Finder's does, rather than only waking the window.
+    // Elsewhere the system frame is dropped and the page draws its own
+    // strip and controls.
     #[cfg(target_os = "macos")]
     let window = window
         .title_bar_style(tauri::TitleBarStyle::Overlay)
@@ -304,7 +318,7 @@ pub(crate) fn desk_window(
     #[cfg(target_os = "linux")]
     allow_microphone(&window);
     #[cfg(target_os = "macos")]
-    lights::seat(&window);
+    lights::inset(&window);
     // The plugin writes size and place to disk on exit, and only
     // updates its cache on close, so a hide that is not an exit
     // would lose the last place unless we save now.
@@ -316,16 +330,6 @@ pub(crate) fn desk_window(
                 window
                     .state::<std::sync::Arc<transfer::Transfers>>()
                     .hand(paths);
-            }
-            #[cfg(target_os = "macos")]
-            if matches!(
-                event,
-                tauri::WindowEvent::Resized(_)
-                    | tauri::WindowEvent::Focused(_)
-                    | tauri::WindowEvent::ScaleFactorChanged { .. }
-                    | tauri::WindowEvent::ThemeChanged(_)
-            ) {
-                lights::seat(&window);
             }
             if !main {
                 return;
@@ -348,8 +352,6 @@ pub(crate) fn show_main_window(app: &tauri::AppHandle) {
         let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
-        #[cfg(target_os = "macos")]
-        lights::seat_shown(&window);
     }
 }
 
@@ -504,6 +506,8 @@ fn start() -> Result<(), String> {
     #[cfg(target_os = "macos")]
     let builder = builder.invoke_handler(tauri::generate_handler![
         notify::notify,
+        backup::backup_save_dialog,
+        backup::restore_backup,
         desks::desk_pair_link,
         desks::desk_pair_ssh,
         desks::desk_forget,
@@ -525,6 +529,8 @@ fn start() -> Result<(), String> {
         updater::get_update_status,
         updater::check_update,
         updater::install_update,
+        updater::download_update,
+        updater::restart_update,
         updater::cancel_update,
         updater::set_update_track,
         speech::speech_capability,
@@ -532,6 +538,7 @@ fn start() -> Result<(), String> {
         speech::speech_start,
         speech::speech_stop,
         speech::speech_cancel,
+        speech::voice_note,
         lights::window_title,
         chat_window::chat_window,
         browser::browser_pane_open,
@@ -542,6 +549,8 @@ fn start() -> Result<(), String> {
     ]);
     #[cfg(not(target_os = "macos"))]
     let builder = builder.invoke_handler(tauri::generate_handler![
+        backup::backup_save_dialog,
+        backup::restore_backup,
         desks::desk_pair_link,
         desks::desk_pair_ssh,
         desks::desk_forget,
@@ -563,6 +572,8 @@ fn start() -> Result<(), String> {
         updater::get_update_status,
         updater::check_update,
         updater::install_update,
+        updater::download_update,
+        updater::restart_update,
         updater::cancel_update,
         updater::set_update_track,
         speech::speech_capability,
@@ -570,6 +581,7 @@ fn start() -> Result<(), String> {
         speech::speech_start,
         speech::speech_stop,
         speech::speech_cancel,
+        speech::voice_note,
         lights::window_title,
         chat_window::chat_window,
         browser::browser_pane_open,

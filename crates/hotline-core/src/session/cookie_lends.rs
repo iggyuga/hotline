@@ -174,6 +174,10 @@ fn sources_off(log: &Log) -> HashSet<String> {
 /// The room's gate from its record, and the watch over its shares.
 pub(super) fn start(room: &Arc<Room>) {
     room.cookie_lending.gate.replace(sources_off(&room.log));
+    // Copies of the person's cookies a desk left on disk when it stopped
+    // mid-read (quit, restarted or killed) go when the next one starts.
+    #[cfg(all(unix, not(test)))]
+    tokio::task::spawn_blocking(crate::computer::cookies::sweep_staging);
     let room = Arc::downgrade(room);
     tokio::spawn(async move {
         loop {
@@ -232,12 +236,13 @@ impl Room {
 
     /// Every share the room records, removed ones too.
     fn lend_records(&self) -> Vec<Lend> {
-        self.log
-            .load(&StreamId::Room)
-            .into_iter()
-            .filter(|event| event["kind"] == "cookie_lend")
-            .filter_map(|event| serde_json::from_value(event["lend"].clone()).ok())
-            .collect()
+        self.log.read(&StreamId::Room, |events| {
+            events
+                .iter()
+                .filter(|event| event["kind"] == "cookie_lend")
+                .filter_map(|event| serde_json::from_value(event["lend"].clone()).ok())
+                .collect()
+        })
     }
 
     fn write_lend(&self, lend: &Lend) -> Result<(), String> {
@@ -366,12 +371,12 @@ impl Room {
             }
         }
         let mut unavailable = inventory.unavailable;
-        unavailable.extend(
-            inventory
-                .refused
-                .iter()
-                .map(|browser| crate::computer::cookies::access_notice(&browser.name, None)),
-        );
+        unavailable.extend(inventory.refused.iter().map(|browser| {
+            browser
+                .blocked_reason
+                .clone()
+                .unwrap_or_else(|| crate::computer::cookies::access_notice(&browser.name, None))
+        }));
         Ok(CookieOfferSites {
             sites: sites
                 .into_iter()
@@ -427,7 +432,7 @@ impl Room {
             })?;
         let cookies = source.read(&site).await?;
         if cookies.is_empty() {
-            return Err("This browser no longer has live cookies for the site.".into());
+            return Err(lending::no_current_sign_in(source.browser_name(), &site));
         }
         let id = new_id();
         let mut lend = Lend {
@@ -493,9 +498,14 @@ impl Room {
             // In the computer from the moment it is asked, so a failure
             // still takes it out.
             lend.in_computer = true;
-            login::deliver(ready, &lend.login, &lend.saved_login(cookies))
-                .await
-                .map_err(|_| "The computer could not take the cookies.".to_string())?;
+            login::deliver(
+                ready,
+                &lend.login,
+                std::slice::from_ref(&lend.site),
+                &lend.saved_login(cookies),
+            )
+            .await
+            .map_err(|_| "The computer could not take the cookies.".to_string())?;
         }
         lend.copied = true;
         Ok(())
@@ -738,7 +748,10 @@ impl Room {
             .ok_or("This share's browser is gone or switched off.")?;
         let cookies = source.read(&lend.site).await?;
         if cookies.is_empty() {
-            return Err("This browser no longer has live cookies for the site.".into());
+            return Err(lending::no_current_sign_in(
+                source.browser_name(),
+                &lend.site,
+            ));
         }
         Ok(cookies)
     }
@@ -871,7 +884,7 @@ impl Room {
                 .to_string()
         } else {
             format!(
-                "(Cookies: the person shared their cookies for {} with your browser, so it is signed in to those sites as them. You never see the cookies themselves.)",
+                "(Cookies: the person shared their cookies for {} with your browser, so it is signed in to those sites as them. The cookies themselves are not shown to you.)",
                 now.join(", ")
             )
         };

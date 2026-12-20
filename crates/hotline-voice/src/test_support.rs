@@ -1,8 +1,32 @@
 //! Inspection and setup used by the real-room call regression tests.
 use super::*;
 pub use crate::dispatcher::meter::Meter;
+pub use crate::front::brief;
 pub use crate::input::validate_audio;
+pub use crate::local_front::NOTHING_RUNNING;
 pub use crate::synthesis::{goodbye, own_voice, speech_ready};
+
+/// GPT-Live's own wire, for a test that plays its server: the session a
+/// call is created with, then what each command puts on the sideband.
+pub struct GptLiveWire(crate::realtime::live::Standing);
+
+impl GptLiveWire {
+    pub fn created(config: &crate::realtime::RealtimeConfig) -> (Self, serde_json::Value) {
+        let opening = crate::realtime::live::opening(&config.instructions);
+        (
+            Self(crate::realtime::live::Standing::new(&config.instructions)),
+            crate::realtime::live::session_settings(
+                &opening.instructions,
+                &opening.items,
+                &config.voice,
+            ),
+        )
+    }
+
+    pub fn sideband(&mut self, command: &crate::realtime::Command) -> Vec<serde_json::Value> {
+        crate::realtime::live::sideband_events(&mut self.0, command)
+    }
+}
 
 pub fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     super::lock(mutex)
@@ -33,6 +57,27 @@ impl Calls {
             Ok(())
         })
         .unwrap();
+    }
+    /// The front of call `id` is saying `text` as line `line`, not kept yet.
+    pub fn test_front_says(&self, id: &str, line: &str, text: &str) {
+        self.change(id, |call| {
+            call.speech_line.update(line, text);
+            Ok(())
+        })
+        .unwrap();
+    }
+    /// Ends call `id` as a newer call's start ends a call it replaces, and
+    /// writes what the end left as the start does. Answers `None` when the
+    /// end left nothing to write, else the front's line it kept.
+    pub fn test_replace(&self, id: &str) -> Option<Option<(String, String)>> {
+        let closing = lock(&self.calls)
+            .iter_mut()
+            .find(|call| call.id == id)?
+            .end_unwritten(VoiceEndReason::Replaced)?;
+        let line = closing.line().cloned();
+        closing.detach();
+        closing.end();
+        Some(line)
     }
     pub fn test_writer(&self, persona: &str) -> String {
         self.writer(persona)
@@ -78,7 +123,15 @@ impl Calls {
         clip: &Clip,
         interrupted: Option<&CancellationToken>,
     ) {
-        self.clip(id, line, index, last, clip, interrupted);
+        self.clip(
+            id,
+            line,
+            index,
+            last,
+            clip,
+            interrupted,
+            crate::heard::Words::None,
+        );
     }
 }
 pub use crate::dispatcher::{speed_family, untrusted};

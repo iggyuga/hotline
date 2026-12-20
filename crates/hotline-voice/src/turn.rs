@@ -1,7 +1,10 @@
 //! A call's turn: hearing the person, answering through the dispatcher or a
 //! teammate, and keeping what was said.
 
+use super::acknowledgement::own_words;
+use super::call_room::Handed;
 use super::dispatcher::Context;
+use super::heard::Words;
 use super::ledger::{self, Kind};
 use super::metering::BUDGET_ERROR;
 use super::record::Speaker;
@@ -9,8 +12,8 @@ use super::speech::{self, Clip};
 use super::spoken::sentences;
 use super::synthesis::{goodbye, speech_ready};
 use super::{
-    BUDGET_LINE, Calls, Delivery, ERROR_LINE, MAX_FAILURES, RETRY_LINE, REWRITE_WAIT, Reply,
-    TranscriptSource, Work, lock, realtime, spoken,
+    BUDGET_LINE, Calls, Delivery, ERROR_LINE, IN_THE_CHAT, MAX_FAILURES, NOTHING_SAID, RETRY_LINE,
+    REWRITE_WAIT, Reply, TranscriptSource, Voiced, Work, lock, realtime, routing, spoken,
 };
 use hotline_contract::{VoiceEndReason, VoiceEvent, VoiceState};
 use std::sync::atomic::Ordering;
@@ -19,6 +22,17 @@ use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
+
+/// The reason a transcribed utterance is dropped because the person moved
+/// on: they spoke over the call, held it, or said something newer first.
+const SUPERSEDED: &str = "dropped: the person spoke over the call, held it or spoke again first";
+
+/// Where the person's words of turn `seq` went: one line in the log for every
+/// utterance heard, so a report of words that got no answer can be read from
+/// the log.
+fn routed(id: &str, seq: u32, place: impl std::fmt::Display) {
+    eprintln!("[voice] call {id}: utterance {seq}: {place}");
+}
 
 impl Calls {
     /// Playback context for the next call-thread turn, separate from the caller's words.
@@ -37,16 +51,38 @@ impl Calls {
         }
     }
 
-    /// State travels with each Turn by turn exchange, outside the saved caller words.
+    /// State travels with each Turn by turn exchange, outside the saved caller
+    /// words, and so does the news that the desk will acknowledge this turn
+    /// ([`Self::acknowledge`]), which changes the contract: taken here, so
+    /// only the prompt that carries it is told.
     pub fn turn_instruction(&self, id: &str) -> String {
         self.change(id, |call| {
+            let contract = if std::mem::take(&mut call.acknowledging) {
+                spoken::ACKNOWLEDGED_CONTRACT
+            } else {
+                spoken::CONTRACT
+            };
             Ok(format!(
-                "{}\n{}",
-                spoken::CONTRACT,
+                "{contract}\n{}",
                 call.conversation.instruction(false)
             ))
         })
         .unwrap_or_else(|_| spoken::CONTRACT.into())
+    }
+
+    /// What a line from a live call tells the main conversation's agent,
+    /// after the person's words and never on the line the person reads: the
+    /// voice on the call already acknowledged the request, so the reply goes
+    /// straight to the work or the answer, in the spoken contract.
+    pub(crate) fn live_work_instruction(&self, id: &str) -> String {
+        let recent = self
+            .change(id, |call| Ok(call.conversation.instruction(false)))
+            .unwrap_or_default();
+        format!(
+            "[Said on a live call with you; the person may hang up while you work, and you keep going either way. {} Your reply is said on the call while it is up and stays in this chat. The call's transcript is thread call:{id}: read it with read_thread when these words point at something said on the call.]\n{}\n{recent}",
+            super::front::BRIEF_RULE,
+            spoken::ACKNOWLEDGED_CONTRACT
+        )
     }
 
     fn narration_instruction(&self, id: Option<&str>, written: &str) -> String {
@@ -62,10 +98,11 @@ impl Calls {
 
     pub(super) fn emit(&self, id: &str, event: VoiceEvent) {
         let _ = self.change(id, |call| {
-            if let VoiceEvent::Said { id, text } = &event
-                && call.front.is_none()
-            {
-                call.speech_line.update(id, text);
+            if let VoiceEvent::Said { id, text } = &event {
+                call.last_line = Some(id.clone());
+                if call.front.is_none() {
+                    call.speech_line.update(id, text);
+                }
             }
             let _ = call.events.send(event);
             Ok(())
@@ -97,6 +134,7 @@ impl Calls {
                 bytes: audio.to_vec(),
             },
             interrupted,
+            Words::sentence(text),
         );
     }
 
@@ -106,14 +144,14 @@ impl Calls {
         context: Context,
         mut work: mpsc::Receiver<Work>,
     ) {
+        // Hearing and speaking fail apart: the ears' failures in a row,
+        // which a step that worked clears, and the voice's refusals in a row,
+        // which only speech that worked clears, since a direct call hears
+        // without speaking. Either ends the call at MAX_FAILURES.
         let mut failures = 0u8;
-        let mut progress_lines = [
-            "I'm still working on that.",
-            "Still on it.",
-            "I'm continuing to work on this.",
-        ]
-        .into_iter()
-        .cycle();
+        let mut unspoken = 0u8;
+        // The person is told the voice refused once a call, not per answer.
+        let mut told_unspoken = false;
         let mut cards = tokio::time::interval(Duration::from_millis(250));
         loop {
             let next = tokio::select! { biased;
@@ -136,6 +174,10 @@ impl Calls {
             let Some(next) = next else {
                 break;
             };
+            let _ = self.change(&id, |call| {
+                call.voiced = Voiced::Silent;
+                Ok(())
+            });
             let result = match &next {
                 Work::Text {
                     seq,
@@ -170,6 +212,12 @@ impl Calls {
                     let bytes = committed.load(Ordering::SeqCst);
                     match transcribed {
                         Ok(text) if bytes != 0 && !speech.is_cancelled() => {
+                            let _ = self.change(&id, |call| {
+                                if let Some(timing) = &mut call.turn_timing {
+                                    timing.mark_stt();
+                                }
+                                Ok(())
+                            });
                             self.respond(
                                 &id,
                                 &context.for_utterance(),
@@ -183,8 +231,24 @@ impl Calls {
                             )
                             .await
                         }
-                        Ok(_) => Ok(()),
-                        Err(error) => Err(error),
+                        Ok(_) => {
+                            routed(
+                                &id,
+                                *seq,
+                                if context.cancel.is_cancelled() {
+                                    "dropped: the call ended"
+                                } else if speech.is_cancelled() {
+                                    SUPERSEDED
+                                } else {
+                                    "dropped: its audio stopped before its last piece came"
+                                },
+                            );
+                            Ok(())
+                        }
+                        Err(error) => {
+                            routed(&id, *seq, format_args!("not heard: {error}"));
+                            Err(error)
+                        }
                     }
                 }
                 Work::Utterance {
@@ -222,70 +286,86 @@ impl Calls {
                     event,
                     chunks,
                     speech,
+                    posted,
                 } => {
                     let chunks = lock(chunks).take().expect("one answer consumer");
-                    self.answer(&id, event, chunks, speech, &context.cancel)
-                        .await
-                }
-                Work::Progress { seq, at, speech } => {
-                    let active = self
-                        .change(&id, |call| {
-                            Ok(call.feedback_at == Some(*at)
-                                && call.answering == Some(*seq)
-                                && call.seq == Some(*seq)
-                                && call.state == VoiceState::Thinking
-                                && !call.caller_speaking
-                                && call.streams.is_empty())
-                        })
-                        .unwrap_or(false);
-                    if active && !speech.is_cancelled() {
-                        let line = progress_lines.next().expect("progress lines never run out");
-                        self.say(&id, line, speech, &context.cancel).await
-                    } else {
-                        Ok(())
+                    let said = self
+                        .answer(&id, event, chunks, speech, &context.cancel)
+                        .await;
+                    // Said whole: a posted result is done. Anything less and
+                    // it is pushed as it is dropped (`Posted`).
+                    if let (Ok(true), Some(posted)) = (&said, posted) {
+                        posted.said();
                     }
+                    said.map(|_| ())
                 }
-                Work::TurnOver(seq) => {
-                    let _ = self.change(&id, |call| {
-                        if call.answering.is_some_and(|answering| answering <= *seq) {
-                            call.answering = None;
-                        }
-                        Ok(())
-                    });
-                    Ok(())
-                }
+                Work::TurnOver(seq) => self.turn_over(&id, *seq, &context.cancel).await,
             };
+            let voiced = self
+                .change(&id, |call| Ok(std::mem::take(&mut call.voiced)))
+                .unwrap_or_default();
+            if let Err(error) = &result {
+                eprintln!("[voice] call {id}: {} failed: {error}", next.step());
+            }
             // A refused reservation is what ends a call on its budget.
             let budget_failed = result.as_ref().err().is_some_and(|e| e == BUDGET_ERROR);
             if !context.cancel.is_cancelled() {
+                let interrupted = next.speech();
                 if budget_failed {
                     self.system_line(&id, BUDGET_LINE, include_bytes!("assets/budget.wav"), None);
                     let _ = self.finish(&id, VoiceEndReason::Budget);
-                } else if result.is_err() {
-                    failures += 1;
-                    if failures >= MAX_FAILURES {
-                        self.system_line(&id, ERROR_LINE, include_bytes!("assets/error.wav"), None);
-                        let _ = self.finish(&id, VoiceEndReason::Error);
+                } else if let Err(error) = &result {
+                    // A voice that would not speak is no reason to ask the
+                    // person to say it again: they were heard, and what would
+                    // have been said is on screen.
+                    let refused = match voiced {
+                        Voiced::Refused(why) => Some(why),
+                        _ if next.speaks() => Some(error.clone()),
+                        _ => None,
+                    };
+                    if let Some(why) = refused {
+                        unspoken += 1;
+                        if unspoken >= MAX_FAILURES {
+                            let line = format!("{why} Please continue by text.");
+                            self.system_line(&id, &line, include_bytes!("assets/error.wav"), None);
+                            let _ = self.finish(&id, VoiceEndReason::Error);
+                        } else if !told_unspoken {
+                            // The clip says "I can't speak right now. My answer
+                            // is on screen." without the provider that refused;
+                            // the line shown names it and why.
+                            told_unspoken = true;
+                            let line = format!("{why} The answer is in the transcript.");
+                            self.system_line(
+                                &id,
+                                &line,
+                                include_bytes!("assets/unspoken.wav"),
+                                interrupted,
+                            );
+                        }
                     } else {
-                        let speech = match &next {
-                            Work::Utterance { speech, .. }
-                            | Work::Text { speech, .. }
-                            | Work::Live { speech, .. }
-                            | Work::Answer { speech, .. }
-                            | Work::Progress { speech, .. }
-                            | Work::Delivery(_, speech)
-                            | Work::Notice(_, speech) => Some(speech),
-                            Work::TurnOver(_) => None,
-                        };
-                        self.system_line(
-                            &id,
-                            RETRY_LINE,
-                            include_bytes!("assets/retry.wav"),
-                            speech,
-                        );
+                        failures += 1;
+                        if failures >= MAX_FAILURES {
+                            self.system_line(
+                                &id,
+                                ERROR_LINE,
+                                include_bytes!("assets/error.wav"),
+                                None,
+                            );
+                            let _ = self.finish(&id, VoiceEndReason::Error);
+                        } else {
+                            self.system_line(
+                                &id,
+                                RETRY_LINE,
+                                include_bytes!("assets/retry.wav"),
+                                interrupted,
+                            );
+                        }
                     }
                 } else {
                     failures = 0;
+                    if matches!(voiced, Voiced::Spoke) {
+                        unspoken = 0;
+                    }
                 }
             }
             if let Work::Delivery(delivery, _) | Work::Notice(delivery, _) = &next
@@ -318,7 +398,7 @@ impl Calls {
     }
 
     pub(super) async fn hear(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         context: &Context,
         seq: u32,
@@ -339,12 +419,25 @@ impl Calls {
         )?;
         let text = tokio::select! {
             () = context.cancel.cancelled() => return Ok(()),
-            () = speech_cancel.cancelled() => return Ok(()),
-            text = stt.transcribe(clip) => text.map_err(|e| e.to_string())?,
+            () = speech_cancel.cancelled() => {
+                routed(id, seq, SUPERSEDED);
+                return Ok(());
+            }
+            text = stt.transcribe(clip) => text.map_err(|e| {
+                routed(id, seq, format_args!("not heard: {e}"));
+                e.to_string()
+            })?,
         };
         if context.cancel.is_cancelled() {
+            routed(id, seq, "dropped: the call ended");
             return Ok(());
         }
+        let _ = self.change(id, |call| {
+            if let Some(timing) = &mut call.turn_timing {
+                timing.mark_stt();
+            }
+            Ok(())
+        });
         self.respond(
             id,
             context,
@@ -357,7 +450,7 @@ impl Calls {
     }
 
     pub(super) async fn respond(
-        &self,
+        self: &Arc<Self>,
         id: &str,
         context: &Context,
         seq: u32,
@@ -365,10 +458,18 @@ impl Calls {
         source: TranscriptSource,
         speech_cancel: &CancellationToken,
     ) -> Result<(), String> {
-        if context.cancel.is_cancelled() || speech_cancel.is_cancelled() {
+        if context.cancel.is_cancelled() {
+            routed(id, seq, "dropped: the call ended");
+            return Ok(());
+        }
+        if speech_cancel.is_cancelled() {
+            routed(id, seq, SUPERSEDED);
             return Ok(());
         }
         let text = text.trim().chars().take(8_000).collect::<String>();
+        // A local front's reply to these words may have started before the
+        // commit; on any way but the local front's, dropping it stops it.
+        let speculated = self.speculated(id, seq);
         // What a front relays, it heard: the call was shown and kept that.
         let relayed = matches!(source, TranscriptSource::Front);
         if !relayed {
@@ -381,6 +482,7 @@ impl Calls {
             );
         }
         if text.is_empty() {
+            routed(id, seq, "dropped: no words were heard in it");
             return Ok(());
         }
         let target = self.change(id, |call| {
@@ -399,12 +501,21 @@ impl Calls {
                 Ok(())
             });
         }
+        // Whether a card waits for the person's answer, read before their
+        // words can settle it ([`Self::answer_card_words`]).
+        let mut card = false;
         if !relayed {
-            let _ = self.change(id, |call| {
-                call.caller_speaking = false;
-                Ok(())
-            });
+            card = self
+                .change(id, |call| {
+                    call.caller_speaking = false;
+                    // A card answered on an earlier turn does not turn this
+                    // turn's work away, as on a live call (`duplex.rs`).
+                    call.cards.answered = false;
+                    Ok(call.cards.waiting())
+                })
+                .unwrap_or(false);
             if let Some(answer) = self.answer_card_words(id, &text).await {
+                routed(id, seq, "the answer to the card the call said");
                 if target.is_some() {
                     self.keep(id, Speaker::Person, &text);
                 }
@@ -412,6 +523,7 @@ impl Calls {
             }
         }
         if goodbye(&text) && source.permits_goodbye() {
+            routed(id, seq, "goodbye: the call ends");
             if self
                 .say(id, "Goodbye.", speech_cancel, &context.cancel)
                 .await
@@ -427,18 +539,53 @@ impl Calls {
             let _ = self.finish(id, VoiceEndReason::Goodbye);
             return Ok(());
         }
-        self.ready_for(id)?;
-        if let Some(target) = target {
-            let thread = self
-                .change(id, |call| Ok(call.thread.clone()))?
-                .ok_or("The call has no thread.")?;
-            let room = self.live_room().ok_or("The desk has closed.")?;
-            room.call_prompt(&target, &thread, &text).await?;
-            return self.change(id, |call| {
-                call.begin_answer(seq);
-                Ok(())
-            });
+        let route = if target.is_some() {
+            self.desk_route(id, &text, card)
+        } else {
+            routing::Route::Front
+        };
+        if route == routing::Route::Core {
+            routed(
+                id,
+                seq,
+                "for the teammate, not the local front: a short reply to its question or a card",
+            );
+        } else if target.is_some()
+            && let Some(answered) = self
+                .local_turn(
+                    id,
+                    seq,
+                    &text,
+                    speculated,
+                    route,
+                    speech_cancel,
+                    &context.cancel,
+                )
+                .await
+        {
+            routed(id, seq, "for the local front to answer");
+            return answered;
         }
+        if let Some(target) = target {
+            return match self
+                .hand_over(id, context, seq, &target, &text, speech_cancel)
+                .await
+            {
+                Ok(handed) => {
+                    routed(id, seq, handed);
+                    Ok(())
+                }
+                Err(error) => {
+                    routed(id, seq, format_args!("not handed to the teammate: {error}"));
+                    Err(error)
+                }
+            };
+        }
+        if let Err(error) = self.ready_for(id) {
+            routed(id, seq, format_args!("not answered: {error}"));
+            return Err(error);
+        }
+        routed(id, seq, "for the call assistant to answer");
         let dispatcher = self.dispatcher()?;
         let context = context.clone();
         let (output, mut answers) = mpsc::channel(8);
@@ -464,6 +611,80 @@ impl Calls {
                 }
             } => result,
         }
+    }
+
+    /// Where the desk sends turn `text` on a call with a local front, before
+    /// the model sees it ([`routing`]); [`routing::Route::Front`] on any
+    /// other call.
+    fn desk_route(&self, id: &str, text: &str, card: bool) -> routing::Route {
+        self.change(id, |call| {
+            Ok(if call.local.is_some() {
+                routing::route(text, call.route_facts(card))
+            } else {
+                routing::Route::Front
+            })
+        })
+        .unwrap_or(routing::Route::Front)
+    }
+
+    /// Hands the person's words on a direct call to the teammate's session,
+    /// with the desk's acknowledgement asked for beside them when it is on,
+    /// and waits for the turn they are, wherever they went.
+    async fn hand_over(
+        self: &Arc<Self>,
+        id: &str,
+        context: &Context,
+        seq: u32,
+        target: &str,
+        text: &str,
+        speech_cancel: &CancellationToken,
+    ) -> Result<Handed, String> {
+        self.ready_for(id)?;
+        let thread = self
+            .change(id, |call| Ok(call.thread.clone()))?
+            .ok_or("The call has no thread.")?;
+        let room = self.live_room().ok_or("The desk has closed.")?;
+        // With `voice.acknowledge` on, the desk asks for a line to say for
+        // the teammate beside the hand-off, never holding it up.
+        let acknowledging = self.acknowledge(id, seq, target, text, speech_cancel, &context.cancel);
+        let prompted = room.call_prompt(target, &thread, text).await;
+        if let Some(tell) = acknowledging {
+            self.told(id, tell, prompted.is_ok());
+        }
+        let handed = prompted?;
+        self.change(id, |call| {
+            if let Some(timing) = &mut call.turn_timing {
+                timing.mark_dispatch();
+            }
+            call.wait_for_turn(seq);
+            Ok(())
+        })?;
+        Ok(handed)
+    }
+
+    /// The teammate's session is done with turn `seq`: the call stops
+    /// waiting on it, and on any earlier turn. When that was the turn of the
+    /// person's latest words and nothing of the teammate's was said since
+    /// them, as when a turn fails or ends silent, the call says so
+    /// ([`NOTHING_SAID`]) rather than only going back to listening.
+    async fn turn_over(&self, id: &str, seq: u32, ended: &CancellationToken) -> Result<(), String> {
+        let unanswered = self.change(id, |call| {
+            let Some(finished) = call.answering.filter(|answering| *answering <= seq) else {
+                return Ok(None);
+            };
+            call.answering = None;
+            let silent = call.front.is_none()
+                && call.state != VoiceState::Held
+                && !call.utterance_pending
+                && call.seq == Some(finished)
+                && !own_words(call);
+            Ok(silent.then(|| (finished, call.speech.clone())))
+        });
+        let Ok(Some((finished, speech))) = unanswered else {
+            return Ok(());
+        };
+        eprintln!("[voice] call {id}: turn {finished} ended with nothing said for it");
+        self.say(id, NOTHING_SAID, &speech, ended).await
     }
 
     pub(super) async fn summary(
@@ -545,7 +766,8 @@ impl Calls {
     /// as its own prose on Turn by turn; live work may use [`Self::unspoken`].
     /// Speaking over it stops it at once, so the call is free for what the person says; the chat has the
     /// written version in any case. A reply that reaches its end is counted
-    /// by how it was said ([`Self::count`]).
+    /// by how it was said ([`Self::count`]). Answers whether it was said
+    /// whole: every sentence handed to the call's voice, nothing cut.
     pub(super) async fn answer(
         &self,
         id: &str,
@@ -553,9 +775,9 @@ impl Calls {
         mut chunks: mpsc::UnboundedReceiver<String>,
         speech: &CancellationToken,
         ended: &CancellationToken,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         if speech.is_cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         let turn_by_turn = !self.fronted(id);
         let (sentences, mut said) = mpsc::channel(8);
@@ -568,9 +790,19 @@ impl Calls {
                 spoken::Spoken::default()
             };
             let mut whole = String::new();
+            let mut first_unit_recorded = false;
             while let Some(chunk) = chunks.recv().await {
                 whole.push_str(&chunk);
                 for sentence in spoken.push(&chunk) {
+                    if !first_unit_recorded && !spoken::speech_text(&sentence).is_empty() {
+                        first_unit_recorded = true;
+                        let _ = self.change(id, |call| {
+                            if let Some(timing) = &mut call.turn_timing {
+                                timing.mark_first_unit();
+                            }
+                            Ok(())
+                        });
+                    }
                     if sentences.send(sentence).await.is_err() {
                         return;
                     }
@@ -592,18 +824,38 @@ impl Calls {
                 }
             };
             for sentence in rest {
+                if !first_unit_recorded && !spoken::speech_text(&sentence).is_empty() {
+                    first_unit_recorded = true;
+                    let _ = self.change(id, |call| {
+                        if let Some(timing) = &mut call.turn_timing {
+                            timing.mark_first_unit();
+                        }
+                        Ok(())
+                    });
+                }
                 if sentences.send(sentence).await.is_err() {
                     return;
                 }
             }
+            // All the reply had was left out as not speech: the call says
+            // where it is rather than nothing, in a fixed line.
+            if !first_unit_recorded && spoken.withheld() && !speech.is_cancelled() {
+                let _ = sentences.send(IN_THE_CHAT.to_string()).await;
+                return;
+            }
+            // A line left out as not speech is in the chat: pointed to as
+            // code and tables are.
+            let unsaid = spoken.withheld();
             let versions = spoken::versions(&whole);
             let written = versions.written;
             let written = self
                 .change(id, |call| Ok(call.conversation.result_text(&written)))
                 .unwrap_or(written);
-            if !speech.is_cancelled() && versions.spoken.as_deref() != Some(written.as_str()) {
+            if !speech.is_cancelled()
+                && (unsaid || versions.spoken.as_deref() != Some(written.as_str()))
+            {
                 let instruction = self.change(id, |call| {
-                    Ok(call.conversation.pointer(&written).then(|| {
+                    Ok(call.conversation.pointer_unsaid(&written, unsaid).then(|| {
                         format!("{} Only supply the brief contextual pointer now; the answer has already been spoken. Do not repeat it.", call.conversation.instruction(true))
                     }))
                 }).ok().flatten();
@@ -611,7 +863,13 @@ impl Calls {
                     && let Ok(assistant) = self.dispatcher()
                     && let Ok(Ok(pointer)) = tokio::time::timeout(
                         REWRITE_WAIT,
-                        assistant.rewrite("", &written, &instruction, self.ledger.clone()),
+                        assistant.rewrite(
+                            "",
+                            &written,
+                            &self.said_lately(id, super::dispatcher::REWRITE_SAID_LINES),
+                            &instruction,
+                            self.ledger.clone(),
+                        ),
                     )
                     .await
                 {
@@ -626,16 +884,23 @@ impl Calls {
         };
         let reply = Mutex::new(Reply::default());
         let say = self.say_reply(id, &mut said, &reply, speech, ended);
-        let result = tokio::select! {
-            () = speech.cancelled() => Ok(()),
-            () = ended.cancelled() => Ok(()),
-            ((), said) = async { tokio::join!(split, say) } => said,
+        let (result, whole) = tokio::select! {
+            () = speech.cancelled() => (Ok(()), false),
+            () = ended.cancelled() => (Ok(()), false),
+            ((), said) = async { tokio::join!(split, say) } => (said, true),
         };
+        let whole = whole && !speech.is_cancelled() && !ended.is_cancelled();
+        let reply = std::mem::take(&mut *lock(&reply));
         let _ = self.change(id, |call| {
             call.streams.remove(event);
+            // A reply that ends asking the person something: while nothing
+            // is said after it, a short answer is the teammate's to hear.
+            if !reply.line.is_empty() {
+                call.teammate_asked =
+                    super::routing::ends_in_question(&reply.text).then(|| reply.line.clone());
+            }
             Ok(())
         });
-        let reply = std::mem::take(&mut *lock(&reply));
         if pointed.load(Ordering::Relaxed)
             && let Ok((Some(persona), thread, false)) = self.change(id, |call| {
                 Ok((
@@ -648,7 +913,7 @@ impl Calls {
             self.keep_spoken(&persona, thread, event, &reply.text);
         }
         let kept = self.keep_reply(id, reply);
-        result.and(kept)
+        result.and(kept).map(|()| whole)
     }
 
     /// What is said of a teammate's whole reply that wrote no spoken version.
@@ -711,11 +976,13 @@ impl Calls {
                 Ok((call.target.clone(), call.words.clone()))
             })
             .ok()?;
+        let said = self.said_lately(id, super::dispatcher::REWRITE_SAID_LINES);
         let rewritten = tokio::time::timeout(
             REWRITE_WAIT,
             assistant.rewrite(
                 &words,
                 written,
+                &said,
                 &self.narration_instruction(Some(id), written),
                 self.ledger.clone(),
             ),
@@ -876,12 +1143,23 @@ impl Calls {
     }
 
     pub(super) fn keep_as(&self, id: &str, speaker: Speaker, line: &str, text: &str) {
-        let _ = self.change(id, |call| {
-            if let Some(record) = &call.record {
-                record.said(speaker, line, text);
-            }
-            Ok(())
+        let heard_by = self.change(id, |call| {
+            let Some(record) = &call.record else {
+                return Ok(None);
+            };
+            record.said(speaker, line, text);
+            Ok((speaker == Speaker::Person)
+                .then(|| record.persona().map(str::to_string))
+                .flatten())
         });
+        // The person's line counts as heard once the call list is let go of:
+        // counting takes the room's exchange lock, and the room holds that
+        // lock while it writes cards, which it tells the calls of.
+        if let Ok(Some(persona)) = heard_by
+            && let Some(room) = self.live_room()
+        {
+            room.person_heard(&persona);
+        }
     }
 
     /// A reply said sentence by sentence, kept once and whole: on a direct

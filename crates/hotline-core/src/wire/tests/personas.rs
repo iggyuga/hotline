@@ -27,8 +27,10 @@ async fn a_new_teammate_takes_the_rooms_defaults() {
     // No room default and no last model used: the driver picks at start.
     assert!(created.get("modelId").is_none(), "{created}");
 
-    // And it is the room's own record, not a value the door made up.
-    assert_eq!(json!(room::roster(&log)), json!([created]));
+    // And it is the room's own record, not a value the door made up, as a
+    // client is served it.
+    let served: Vec<Value> = room::roster(&log).iter().map(Persona::served).collect();
+    assert_eq!(json!(served), json!([created]));
 }
 
 #[tokio::test]
@@ -48,6 +50,7 @@ async fn a_draft_that_names_things_keeps_them() {
         effort_id: None,
         computer: None,
         background_work: Some(true),
+        face_seed: None,
     };
     ask(
         &mut socket,
@@ -57,11 +60,111 @@ async fn a_draft_that_names_things_keeps_them() {
     let created = heard(&mut socket).await["result"].clone();
     assert_eq!(created["goal"], "Keep the harbour running.");
     assert_eq!(created["team"], "harbour");
-    assert_eq!(created["backendId"], "cursor");
+    // `cursor` is Grok Build's old id: the teammate is made on Grok Build.
+    assert_eq!(created["backendId"], "grok-build");
     assert_eq!(created["cwd"], "/tmp/harbour");
     assert_eq!(created["reach"], "machine");
     assert_eq!(created["modelId"], "gpt-5");
     assert_eq!(created["backgroundWork"], true);
+}
+
+/// A working directory the person chooses that is itself a link is kept as
+/// the folder it leads to now, since a teammate on workspace reach is never
+/// opened through a link at its root later. Folders above it are kept as
+/// spelled, links or not, and a link to no folder is refused.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_chosen_working_directory_that_is_a_link_is_kept_as_its_folder() {
+    let (root, log, port) = door("cwd-link");
+    let mut socket = desk(port).await;
+    let real = root.join("real");
+    std::fs::create_dir_all(real.join("project")).unwrap();
+    let alias = root.join("alias");
+    std::os::unix::fs::symlink(&real, &alias).unwrap();
+    let linked = root.join("linked");
+    std::os::unix::fs::symlink(real.join("project"), &linked).unwrap();
+    let resolved = dunce::canonicalize(real.join("project")).unwrap();
+    let draft = |cwd: &std::path::Path| PersonaDraft {
+        name: "Bob".to_string(),
+        goal: None,
+        team: None,
+        backend_id: None,
+        cwd: Some(cwd.to_string_lossy().into_owned()),
+        reach: None,
+        folders: None,
+        model_id: None,
+        effort_id: None,
+        computer: None,
+        background_work: None,
+        face_seed: None,
+    };
+
+    ask(
+        &mut socket,
+        json!({ "id": 1, "cmd": "persona.create", "params": { "draft": draft(&linked) } }),
+    )
+    .await;
+    let created = heard(&mut socket).await["result"].clone();
+    assert_eq!(created["cwd"], json!(resolved.to_string_lossy()));
+
+    let through = alias.join("project");
+    ask(
+        &mut socket,
+        json!({ "id": 2, "cmd": "persona.create", "params": { "draft": draft(&through) } }),
+    )
+    .await;
+    let kept = heard(&mut socket).await["result"].clone();
+    assert_eq!(kept["cwd"], json!(through.to_string_lossy()));
+
+    let id = kept["id"].as_str().unwrap().to_string();
+    ask(
+        &mut socket,
+        json!({ "id": 3, "cmd": "persona.update", "params": { "id": id, "patch": { "cwd": linked } } }),
+    )
+    .await;
+    let updated = heard(&mut socket).await["result"].clone();
+    assert_eq!(updated["cwd"], json!(resolved.to_string_lossy()));
+
+    let dangling = root.join("dangling");
+    std::os::unix::fs::symlink(root.join("gone"), &dangling).unwrap();
+    ask(
+        &mut socket,
+        json!({ "id": 4, "cmd": "persona.update", "params": { "id": id, "patch": { "cwd": dangling } } }),
+    )
+    .await;
+    let refused = heard(&mut socket).await;
+    assert_eq!(refused["ok"], false, "{refused}");
+    assert_eq!(
+        updated,
+        room::roster(&log)
+            .into_iter()
+            .find(|p| p.id == id)
+            .unwrap()
+            .served()
+    );
+
+    // Which directory it is, the desk reads when the folder is chosen and
+    // never takes from a client; choosing the same path again reads it anew.
+    let identity = |path: &std::path::Path| json!(crate::tools::path_identity(path).unwrap());
+    assert_eq!(created["cwdIdentity"], identity(&resolved));
+    ask(
+        &mut socket,
+        json!({ "id": 5, "cmd": "persona.update", "params": { "id": id, "patch": { "cwdIdentity": "1:1", "name": "Bobby" } } }),
+    )
+    .await;
+    let named = heard(&mut socket).await["result"].clone();
+    assert_eq!(named["cwdIdentity"], identity(&resolved));
+    std::fs::rename(&resolved, root.join("project-was")).unwrap();
+    std::fs::create_dir(&resolved).unwrap();
+    ask(
+        &mut socket,
+        json!({ "id": 6, "cmd": "persona.update", "params": { "id": id, "patch": { "cwd": resolved } } }),
+    )
+    .await;
+    let chosen = heard(&mut socket).await["result"].clone();
+    assert_eq!(chosen["cwd"], json!(resolved.to_string_lossy()));
+    assert_eq!(chosen["cwdIdentity"], identity(&resolved));
+    assert_ne!(chosen["cwdIdentity"], named["cwdIdentity"]);
 }
 
 #[tokio::test]
@@ -80,7 +183,8 @@ async fn a_patch_is_folded_over_the_teammate_and_the_whole_record_is_written_aga
     assert_eq!(updated["name"], "Ada Lovelace");
     assert_eq!(updated["goal"], ada["goal"]);
     assert_eq!(updated["createdAt"], ada["createdAt"]);
-    assert_eq!(json!(room::roster(&log)), json!([updated]));
+    let served: Vec<Value> = room::roster(&log).iter().map(Persona::served).collect();
+    assert_eq!(json!(served), json!([updated]));
 
     ask(
         &mut socket,
@@ -350,6 +454,7 @@ async fn session_set_config_on_an_acp_teammate_goes_to_the_room() {
         effort_id: None,
         computer: None,
         background_work: None,
+        face_seed: None,
     };
     ask(
         &mut socket,
@@ -463,6 +568,7 @@ async fn session_start_writes_the_reported_model_on_an_acp_teammate() {
         effort_id: None,
         computer: None,
         background_work: None,
+        face_seed: None,
     };
     ask(
         &mut socket,
@@ -511,6 +617,7 @@ async fn session_start_keeps_the_model_mode_and_effort_an_acp_teammate_has() {
         effort_id: Some("high".to_string()),
         computer: None,
         background_work: None,
+        face_seed: None,
     };
     ask(
         &mut socket,
@@ -601,4 +708,85 @@ async fn persona_update_of_reach_reattaches_and_a_name_patch_does_not() {
         vec![id],
         "an invalid patch must not revoke a working session"
     );
+}
+
+/// A face seed is the draft's, checked as `avatar.preview` checks it: a
+/// plain seed is kept on the teammate with the bubble its face wears, a
+/// seed that is empty, long, or not plain is refused before anything is
+/// written, and `persona.update` never changes one.
+#[tokio::test]
+async fn a_draft_keeps_a_plain_face_seed_and_refuses_any_other() {
+    let (_root, log, port) = door("face-seed");
+    let mut socket = desk(port).await;
+    let seed = "3fbb7d63-0a3e-4c6a-9c0e-8f6f8e8e6b39";
+
+    ask(
+        &mut socket,
+        json!({ "id": 1, "cmd": "avatar.preview", "params": { "seed": seed } }),
+    )
+    .await;
+    let preview = answered(&mut socket, 1).await;
+    assert_eq!(preview["ok"], true, "{preview}");
+    let svg = preview["result"]["svg"].as_str().unwrap();
+    assert!(svg.starts_with("<svg"), "{svg}");
+    assert!(!svg.contains("<script") && !svg.contains("<image"), "{svg}");
+    assert!(room::roster(&log).is_empty(), "a preview writes nothing");
+
+    ask(
+        &mut socket,
+        json!({ "id": 2, "cmd": "persona.create", "params": { "draft": { "name": "Ada", "faceSeed": seed } } }),
+    )
+    .await;
+    let made = answered(&mut socket, 2).await["result"].clone();
+    assert_eq!(made["faceSeed"], seed);
+    let id = made["id"].as_str().unwrap().to_string();
+    let worn = crate::session::avatar::face::own_bubble(seed).name;
+    if worn == crate::session::avatar::face::own_bubble(&id).name {
+        assert!(made.get("bubble").is_none(), "{made}");
+    } else {
+        assert_eq!(made["bubble"], worn);
+    }
+
+    let long = "a".repeat(65);
+    for (n, bad) in [
+        "",
+        long.as_str(),
+        "a b",
+        "../ada",
+        "ada.png",
+        "ädä",
+        "<svg>",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let n = i64::try_from(n).unwrap();
+        ask(
+            &mut socket,
+            json!({ "id": 10 + n, "cmd": "avatar.preview", "params": { "seed": bad } }),
+        )
+        .await;
+        let refused = answered(&mut socket, 10 + n).await;
+        assert_eq!(refused["ok"], false, "{bad:?} previewed: {refused}");
+        ask(
+            &mut socket,
+            json!({ "id": 30 + n, "cmd": "persona.create", "params": { "draft": { "name": "Bea", "faceSeed": bad } } }),
+        )
+        .await;
+        let refused = answered(&mut socket, 30 + n).await;
+        assert_eq!(refused["ok"], false, "{bad:?} made a teammate: {refused}");
+    }
+    assert_eq!(
+        room::roster(&log).len(),
+        1,
+        "a refused seed makes no teammate"
+    );
+
+    ask(
+        &mut socket,
+        json!({ "id": 50, "cmd": "persona.update", "params": { "id": id, "patch": { "faceSeed": "other" } } }),
+    )
+    .await;
+    assert_eq!(answered(&mut socket, 50).await["ok"], true);
+    assert_eq!(room::roster(&log)[0].face_seed.as_deref(), Some(seed));
 }

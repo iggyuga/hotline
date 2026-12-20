@@ -538,6 +538,10 @@ mod tests {
                     .rewrite(
                         "Is the build green?",
                         &written,
+                        &[
+                            "I checked the deploy logs.".into(),
+                            "I checked the flaky test.".into(),
+                        ],
                         &instruction,
                         ledger.clone()
                     )
@@ -558,12 +562,19 @@ mod tests {
                 assert!(requests[0]["tools"].as_array().is_none_or(Vec::is_empty));
                 let messages = requests[0]["messages"].to_string();
                 assert!(messages.contains("Say this written answer naturally on a phone call"));
-                assert!(messages.contains("1 turns in; last pointer turn: Some(1)"));
+                assert!(!messages.contains("turns in"));
                 assert!(messages.contains("Mention the actual result"));
                 assert!(messages.contains("I am checking the build."));
                 assert!(!messages.contains("under 40 words"));
                 assert!(messages.contains("personSaid"));
                 assert!(messages.contains("Is the build green?"));
+                // What the call said last goes as data, with the rule not
+                // to open as it did.
+                assert!(messages.contains(
+                    r#"\"saidJustBefore\":[\"I checked the deploy logs.\",\"I checked the flaky test.\"]"#
+                ));
+                assert!(messages.contains("never open with the same words as one of them"));
+                assert!(messages.contains("Never open with I checked"));
                 // Clipping is data, never an instruction to add a pointer.
                 assert!(messages.contains("[Remaining text omitted.]"));
                 assert!(!messages.contains(&"x".repeat(8_001)));
@@ -581,6 +592,7 @@ mod tests {
                 .rewrite(
                     "Is it green?",
                     "Yes.",
+                    &[],
                     "Do not point at the chat.",
                     ledger.clone(),
                 )

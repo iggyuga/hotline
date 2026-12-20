@@ -29,7 +29,7 @@ test("several desks list each desk's pins, then who waits on the person, then wh
 	expect(ids(order.rest)).toEqual(["grizzly/m", "grizzly/lou", "local/clementine"]);
 });
 
-test("the filter narrows the team to one desk, and the desk on screen reads its own roster", () => {
+test("the team includes all desks and reads the current roster for the desk on screen", () => {
 	const desks = [{ id: "local" }, { id: "grizzly" }];
 	const here = [entry("clementine")];
 	const elsewhere = { grizzly: [entry("lou")], local: [entry("stale")] };
@@ -37,7 +37,6 @@ test("the filter narrows the team to one desk, and the desk on screen reads its 
 		["local", ["clementine"]],
 		["grizzly", ["lou"]],
 	]);
-	expect(shownTeam(desks, "local", "grizzly", here, elsewhere).map((one) => one.deskId)).toEqual(["grizzly"]);
 	expect(shownTeam([], "", null, here, {})).toEqual([{ deskId: "", entries: here }]);
 });
 
@@ -57,7 +56,11 @@ test("one rail lists every desk's teammates with their desk, dims an unreachable
 	});
 	replaceDesks([desk(LOCAL_DESK, "This computer", "local"), desk("grizzly", "grizzly", "remote", "open"), desk("lab", "lab", "remote", "unreachable")]);
 	setActiveDesk(LOCAL_DESK);
-	setDeskFilter(null);
+	// Lab has been out of reach longer than its redial takes to slow down (calm.ts): away, so dimmed.
+	const { observe, AWAY_MS } = await import("../src/calm");
+	observe("desk:lab", false, Date.now() - AWAY_MS);
+	// An older installation may have saved a desk filter. The rail must ignore it.
+	localStorage.setItem("hotline.rail.desk", "grizzly");
 	const picked: Array<[string, string | undefined]> = [];
 	const container = document.createElement("div");
 	document.body.append(container);
@@ -69,13 +72,13 @@ test("one rail lists every desk's teammates with their desk, dims an unreachable
 				elsewhere={{ grizzly: [entry("lou", { latest: 20 })], lab: [entry("wren", { latest: 5 })] }}
 				selectedId="clementine"
 				seen={{ clementine: 10 }}
-				connection="open"
 				onSelect={(id, deskId) => picked.push([id, deskId])}
 				onEdit={() => {}}
 				onDelete={() => {}}
 				onPin={() => {}}
+				onArrange={() => {}}
 				onLead={() => {}}
-				onAddDesk={() => {}}
+
 				onNew={() => {}}
 				settings={null}
 				search={null}
@@ -85,26 +88,80 @@ test("one rail lists every desk's teammates with their desk, dims an unreachable
 	const labels = () => [...container.querySelectorAll("[data-teammate-row]")].map((row) => row.getAttribute("aria-label"));
 	try {
 		await act(async () => render());
-		expect(labels()).toEqual(["LOU · grizzly, unread", "CLEMENTINE · This computer", "WREN · lab, unread, unreachable"]);
+		expect(labels()).toEqual(["LOU · grizzly, unread", "CLEMENTINE", "WREN · lab, unread, unreachable"]);
 		expect(container.querySelector('[aria-label="WREN · lab, unread, unreachable"]')!.hasAttribute("data-offline")).toBe(true);
 		await act(async () => {
 			(container.querySelector('[aria-label="LOU · grizzly, unread"]') as unknown as HTMLElement).click();
-			(container.querySelector('[aria-label="CLEMENTINE · This computer"]') as unknown as HTMLElement).click();
+			(container.querySelector('[aria-label="CLEMENTINE"]') as unknown as HTMLElement).click();
 		});
 		expect(picked).toEqual([
 			["lou", "grizzly"],
 			["clementine", undefined],
 		]);
-		// Narrowed to one desk, the rail lists that desk's teammates alone and never swaps the window.
-		await act(async () => setDeskFilter("grizzly"));
-		expect(labels()).toEqual(["LOU · grizzly, unread"]);
-		await act(async () => setDeskFilter(null));
-		expect(labels()).toHaveLength(3);
+		expect(container.querySelector(".account-name, [aria-label='Desks']")).toBeNull();
 	} finally {
 		await act(async () => {
 			root.unmount();
 		});
 		setDeskFilter(null);
+		replaceDesks([]);
+		await teardown();
+	}
+});
+
+test("a teammate of another desk has its picture read from that desk, not the one on screen", async () => {
+	const { teardown } = installDom();
+	const { act } = await import("react");
+	const { createRoot } = await import("react-dom/client");
+	const { spyOn } = await import("bun:test");
+	const { Rail } = await import("../src/components/Rail");
+	const { forgetAvatars } = await import("../src/avatars");
+	const { replaceDesks, setActiveDesk, wireFor, LOCAL_DESK } = await import("../src/desks");
+	const desk = (id: string, kind: "local" | "remote") => ({ id, name: id, kind, origin: "http://127.0.0.1:1", token: `token-${id}`, ...(kind === "remote" ? { state: "open" as const } : {}) });
+	replaceDesks([desk(LOCAL_DESK, "local"), desk("grizzly", "remote")]);
+	setActiveDesk(LOCAL_DESK);
+	forgetAvatars();
+	const asked: string[] = [];
+	const answer = (deskId: string) =>
+		spyOn(wireFor(deskId), "command").mockImplementation((async (cmd: string, params: { personaId: string }) => {
+			asked.push(`${deskId}:${cmd}:${params.personaId}`);
+			return { name: "face", mimeType: "image/png", size: 1, offset: 0, data: "AA==" };
+		}) as never);
+	const spies = [answer(LOCAL_DESK), answer("grizzly")];
+	const faced = (id: string, hash: string, more: { pin?: number } = {}) => ({ ...entry(id, more), persona: { id, name: id.toUpperCase(), goal: "", avatar: { hash } } }) as unknown as RosterEntry;
+	const container = document.createElement("div");
+	document.body.append(container);
+	const root = createRoot(container);
+	try {
+		await act(async () =>
+			root.render(
+				<Rail
+					entries={[faced("clementine", "hash-c")]}
+					elsewhere={{ grizzly: [faced("ghost", "hash-g", { pin: 0 }), faced("lou", "hash-l")] }}
+					selectedId="clementine"
+					seen={{}}
+					onSelect={() => {}}
+					onEdit={() => {}}
+					onDelete={() => {}}
+					onPin={() => {}}
+					onArrange={() => {}}
+					onLead={() => {}}
+					onNew={() => {}}
+					settings={null}
+					search={null}
+					deskKey={null}
+				/>,
+			),
+		);
+		await act(async () => new Promise((resolve) => setTimeout(resolve, 0)));
+		expect(asked.sort()).toEqual([`grizzly:avatar.read:ghost`, `grizzly:avatar.read:lou`, `${LOCAL_DESK}:avatar.read:clementine`].sort());
+		expect(container.querySelectorAll("img.avatar-picture")).toHaveLength(3);
+	} finally {
+		await act(async () => {
+			root.unmount();
+		});
+		for (const spy of spies) spy.mockRestore();
+		forgetAvatars();
 		replaceDesks([]);
 		await teardown();
 	}
@@ -129,13 +186,13 @@ test("in the faces-only rail a face grows out over its own row to the right: the
 					entries={[entry("huck", { latest: 10 })]}
 					selectedId={null}
 					seen={{ huck: 10 }}
-					connection="open"
 					onSelect={() => {}}
 					onEdit={() => {}}
 					onDelete={() => {}}
 					onPin={() => {}}
+					onArrange={() => {}}
 					onLead={() => {}}
-					onAddDesk={() => {}}
+
 					onNew={() => {}}
 					compact
 					settings={null}

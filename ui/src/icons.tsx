@@ -90,6 +90,34 @@ export const SearchIcon = ({ className }: IconProps) => (
 	</Icon>
 );
 
+/* The conversation's menu: three lines, the last shorter, as the phone's key
+ * draws it. Each line is its own stroke so the key can fold them into an X
+ * while the menu is open (index.css, `.menu-mark`): the last is drawn full
+ * length and dashed short, so it grows to meet the first. */
+export const MenuIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path className="menu-mark menu-mark-top" d="M2.75 4.25h10.5" />
+		<path className="menu-mark menu-mark-middle" d="M2.75 8h10.5" />
+		<path className="menu-mark menu-mark-bottom" d="M2.75 11.75h10.5" strokeDasharray="6.5 20" />
+	</Icon>
+);
+
+/* The model a teammate runs on: a spark, and a smaller one beside it. */
+export const SparkleIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path d="M6.5 2.75l1.1 2.9 2.9 1.1-2.9 1.1-1.1 2.9-1.1-2.9-2.9-1.1 2.9-1.1z" />
+		<path d="M11.75 9.75l.5 1.25 1.25.5-1.25.5-.5 1.25-.5-1.25-1.25-.5 1.25-.5z" />
+	</Icon>
+);
+
+/* A teammate's own settings: a person, as a contact card heads with one. */
+export const PersonIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<circle cx="8" cy="5.25" r="2.5" />
+		<path d="M3.25 13.5c0-2.6 2.1-4.5 4.75-4.5s4.75 1.9 4.75 4.5" />
+	</Icon>
+);
+
 /* Settings as two sliders: a cog's rays round a circle read as a sun, a light-mode switch. */
 export const SettingsIcon = ({ className }: IconProps) => (
 	<Icon className={className}>
@@ -124,10 +152,25 @@ export const FolderIcon = ({ className }: IconProps) => (
 	</Icon>
 );
 
+/* Opens in another app: an arrow out of a box, on a key whose file leaves Hotline. */
+export const OpenOutsideIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path d="M6.5 3.5h-2a1 1 0 0 0-1 1v7a1 1 0 0 0 1 1h7a1 1 0 0 0 1-1v-2M9 3.5h3.5V7M12.5 3.5 7.5 8.5" />
+	</Icon>
+);
+
 /* Save a copy: down into a tray. */
 export const SaveIcon = ({ className }: IconProps) => (
 	<Icon className={className}>
 		<path d="M8 2.5v8M5 7.5l3 3 3-3M3 12.5h10" />
+	</Icon>
+);
+
+/* Backup: a box with its lid on, the whole desk kept in one. */
+export const BackupIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<rect x="2.25" y="2.75" width="11.5" height="3.5" rx="1" />
+		<path d="M3.25 6.25v5.5a1.5 1.5 0 0 0 1.5 1.5h6.5a1.5 1.5 0 0 0 1.5-1.5v-5.5M6.5 9h3" />
 	</Icon>
 );
 
@@ -136,6 +179,14 @@ export const LockIcon = ({ className }: IconProps) => (
 	<Icon className={className}>
 		<rect x="3.5" y="7" width="9" height="6.5" rx="1.5" />
 		<path d="M5.5 7V5a2.5 2.5 0 0 1 5 0v2" />
+	</Icon>
+);
+
+/** A key: an API key, as against a sign-in. */
+export const KeyIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<circle cx="5.5" cy="10.5" r="2.75" />
+		<path d="M7.5 8.5 13 3M11 5l1.5 1.5M9.5 6.5 11 8" />
 	</Icon>
 );
 
@@ -158,7 +209,13 @@ export const ArrowLeftIcon = ({ className }: IconProps) => (
 	</Icon>
 );
 
-export const ArrowDownIcon = ({ className }: IconProps) => (
+export const ArrowRightIcon = ({ className }: IconProps) => (
+	<Icon className={className} strokeWidth={1.75}>
+		<path d="M3.5 8h9M8.75 4.25L12.5 8l-3.75 3.75" />
+	</Icon>
+);
+
+export const ArrowDownIcon =({ className }: IconProps) => (
 	<Icon className={className} strokeWidth={1.75}>
 		<path d="M8 3.5v9M4.25 8.75L8 12.5l3.75-3.75" />
 	</Icon>
@@ -167,6 +224,14 @@ export const ArrowDownIcon = ({ className }: IconProps) => (
 export const StopIcon = ({ className }: IconProps) => (
 	<Icon className={className}>
 		<rect x="4.5" y="4.5" width="7" height="7" rx="1.5" fill="currentColor" stroke="none" />
+	</Icon>
+);
+
+/* The message box's Stop key: a fuller square, so the one way to interrupt
+ * reads at a glance in its round key. */
+export const StopKeyIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<rect x="3" y="3" width="10" height="10" rx="2" fill="currentColor" stroke="none" />
 	</Icon>
 );
 
@@ -188,13 +253,6 @@ export const ChevronRightIcon = ({ className }: IconProps) => (
 	</Icon>
 );
 
-/* Change agent: one arrow out, one back. */
-export const SwapIcon = ({ className }: IconProps) => (
-	<Icon className={className}>
-		<path d="M3 5.5h9.5M10.25 3.25l2.25 2.25-2.25 2.25M13 10.5H3.5M5.75 8.25L3.5 10.5l2.25 2.25" />
-	</Icon>
-);
-
 /** Fast mode: a bolt. */
 export const FastIcon = ({ className }: IconProps) => (
 	<Icon className={className}>
@@ -213,6 +271,14 @@ export const EyeIcon = ({ className }: IconProps) => (
 	<Icon className={className}>
 		<path d="M1.75 8s2.25-4.25 6.25-4.25S14.25 8 14.25 8 12 12.25 8 12.25 1.75 8 1.75 8z" />
 		<circle cx="8" cy="8" r="1.9" />
+	</Icon>
+);
+
+/* A teammate's desk browser, in the menu: a globe, as the phone draws its row. */
+export const GlobeIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<circle cx="8" cy="8" r="5.75" />
+		<path d="M2.25 8h11.5M8 2.25c1.6 1.6 2.4 3.5 2.4 5.75S9.6 12.15 8 13.75M8 2.25C6.4 3.85 5.6 5.75 5.6 8s.8 4.15 2.4 5.75" />
 	</Icon>
 );
 
@@ -247,10 +313,25 @@ export const ProgressRing = ({ className, value }: IconProps & { value: number |
 	);
 };
 
+/* A teammate's tools, on its Settings: a plug, what it is given to connect to. */
+export const PlugIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path d="M6 2.5v3M10 2.5v3M4.5 5.5h7v2.25a3.5 3.5 0 0 1-7 0zM8 11.25v2.25" />
+	</Icon>
+);
+
 export const ClockIcon = ({ className }: IconProps) => (
 	<Icon className={className}>
 		<circle cx="8" cy="8" r="5.75" />
 		<path d="M8 4.75V8l2.25 1.5" />
+	</Icon>
+);
+
+/** A teammate's inbox: a tray, what was sent to it and what it sent. */
+export const InboxIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path d="M2.75 9.25 4.5 4.25a1 1 0 0 1 .94-.75h5.12a1 1 0 0 1 .94.75l1.75 5v2.5a1 1 0 0 1-1 1h-8.5a1 1 0 0 1-1-1z" />
+		<path d="M2.75 9.25h2.9a2.35 2.35 0 0 0 4.7 0h2.9" />
 	</Icon>
 );
 
@@ -363,5 +444,64 @@ export const HangUpIcon = ({ className }: IconProps) => (
 export const LeadIcon = ({ className }: IconProps) => (
 	<Icon className={className} strokeWidth={1}>
 		<path fill="currentColor" d="M8 1.75l1.84 3.73 4.11.6-2.97 2.9.7 4.09L8 11.13l-3.68 1.94.7-4.09-2.97-2.9 4.11-.6z" />
+	</Icon>
+);
+
+/*
+ * Settings' rail glyphs that had no glyph of their own: the same 16px grid
+ * and 1.5 stroke as the rest, round caps and joins.
+ */
+
+/* Desks: two machines stacked, as a rack draws them. */
+export const DesksIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<rect x="2.5" y="2.75" width="11" height="4.25" rx="1.25" />
+		<rect x="2.5" y="9" width="11" height="4.25" rx="1.25" />
+		<path d="M5 4.9h.01M5 11.15h.01" />
+	</Icon>
+);
+
+/* Tools: a wrench. */
+export const ToolsIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path d="M9.9 2.6a3.25 3.25 0 0 0-3.55 4.4L2.9 10.45a1.35 1.35 0 0 0 1.9 1.9L8.25 8.9a3.25 3.25 0 0 0 4.4-3.55l-1.85 1.85-1.75-.25-.25-1.75z" />
+	</Icon>
+);
+
+/* Skills: an open book. */
+export const SkillsIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path d="M8 4.25c-1.25-.9-2.9-1.25-5.25-1.25v9c2.35 0 4 .35 5.25 1.25 1.25-.9 2.9-1.25 5.25-1.25V3c-2.35 0-4 .35-5.25 1.25z" />
+		<path d="M8 4.25v9" />
+	</Icon>
+);
+
+/* Updates: an arrow coming round to where it started. */
+export const UpdatesIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path d="M13 8a5 5 0 1 1-1.46-3.54" />
+		<path d="M13 2.75v2.5h-2.5" />
+	</Icon>
+);
+
+/* Remote: a phone, the thing that reaches the desk from away. */
+export const DeviceIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<rect x="4.5" y="1.75" width="7" height="12.5" rx="1.5" />
+		<path d="M7.25 11.75h1.5" />
+	</Icon>
+);
+
+/* A choice made in place: a pull-down's chevrons, one up and one down. */
+export const UpDownIcon = ({ className }: IconProps) => (
+	<Icon className={className}>
+		<path d="M5.5 6.25 8 3.75l2.5 2.5M5.5 9.75 8 12.25l2.5-2.5" />
+	</Icon>
+);
+
+/* More: what else a row can do, three dots. */
+export const MoreIcon = ({ className }: IconProps) => (
+	<Icon className={className} strokeWidth={2}>
+		<path d="M3.75 8h.01M8 8h.01M12.25 8h.01" />
 	</Icon>
 );

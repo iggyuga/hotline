@@ -127,7 +127,7 @@ fn dispatcher(
         if !is_chat(model) {
             continue;
         }
-        let efforts = crate::models::efforts(&choice.id);
+        let efforts = vault.efforts(&choice.id);
         let entry = CapabilityModel {
             id: model.to_string(),
             label: Some(choice.name.clone()).filter(|name| name != model),
@@ -280,7 +280,7 @@ mod tests {
         assert_eq!(super::device_name("linux"), "this computer");
         assert_eq!(super::device_name("windows"), "this computer");
     }
-    use hotline_voice::realtime::{live, socket};
+    use hotline_voice::realtime::{gemini, live, socket};
 
     /// The live group lists the realtime models the voice crate can run.
     /// Where the snapshot knows one of them, the kind classifier must agree
@@ -291,6 +291,7 @@ mod tests {
             ("xai", socket::GROK_MODEL),
             ("openai", socket::OPENAI_MODEL),
             ("openai-codex", live::MODEL),
+            ("google", gemini::MODEL),
         ] {
             let known = models::catalog()
                 .providers
@@ -304,6 +305,10 @@ mod tests {
         }
         assert_eq!(
             models::kind("openai", socket::OPENAI_MODEL, &Said::Nothing),
+            ModelKind::Realtime
+        );
+        assert_eq!(
+            models::kind("google", gemini::MODEL, &Said::Nothing),
             ModelKind::Realtime
         );
     }

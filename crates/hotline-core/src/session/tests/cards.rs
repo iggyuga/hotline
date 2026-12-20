@@ -215,7 +215,7 @@ async fn a_fresh_sessions_id_is_remembered_after_the_turn_that_proves_it() {
     *lock(&agents.driver.session_id) = Some("s-1".to_string());
     let log = scratch("checkpoint");
     let mut ada = persona("ada");
-    ada.backend_id = "cursor".to_string();
+    ada.backend_id = "grok-build".to_string();
     // A checkpoint another harness left is not this one's to touch.
     ada.session_checkpoints = vec![SessionCheckpoint {
         backend_id: "opencode".to_string(),
@@ -239,7 +239,7 @@ async fn a_fresh_sessions_id_is_remembered_after_the_turn_that_proves_it() {
     }
     assert_eq!(
         checkpoints(&room, "ada"),
-        ["opencode/elsewhere", "cursor/s-1"]
+        ["opencode/elsewhere", "grok-build/s-1"]
     );
     assert_eq!(
         markers(&room, "ada")[0]["sessionId"],
@@ -253,6 +253,107 @@ async fn a_fresh_sessions_id_is_remembered_after_the_turn_that_proves_it() {
         .await
         .unwrap();
     assert_eq!(checkpoints(&room, "ada"), ["opencode/elsewhere"]);
+}
+
+/// A checkpoint rewrites the teammate's whole record, so it waits for the
+/// policy lock every other write holds: a narrowing (Whole machine off, a
+/// login taken away) and a grant made while it waits both survive it,
+/// rather than a copy read before them putting the old access back.
+#[tokio::test]
+async fn a_checkpoint_waits_for_the_policy_lock_so_a_narrowing_and_a_grant_made_meanwhile_survive()
+{
+    let log = scratch("checkpoint-locked");
+    let mut ada = persona("ada");
+    ada.reach = Some(Reach::Machine);
+    ada.secrets = Some(vec!["NPM_TOKEN".to_string()]);
+    enrol(&log, &ada);
+    enrol(&log, &persona("bob"));
+    let room = Room::with_agents(
+        log,
+        Arc::new(DeskKeys),
+        Fake::new(Scripted::new(Vec::new())),
+    );
+    let policy = room.policy_update_lock();
+    let held = policy.lock().await;
+    room.write_checkpoint(room.checkpoint_write("ada", "hotline", Some("s-1".to_string())));
+    // The write is waiting on the lock, between nothing and its read.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut narrowed = room.persona("ada").unwrap();
+    narrowed.reach = Some(Reach::Workspace);
+    narrowed.secrets = None;
+    crate::room::append_persona(&room.log, &narrowed).unwrap();
+    crate::session::consent::grant(&room.log, "bob", "ada", "hotline").unwrap();
+    assert_eq!(
+        checkpoints(&room, "ada"),
+        [] as [String; 0],
+        "not written yet"
+    );
+    drop(held);
+
+    until("the checkpoint is written", || {
+        checkpoints(&room, "ada") == ["hotline/s-1"]
+    })
+    .await;
+    let ada = room.persona("ada").unwrap();
+    assert_eq!(ada.reach, Some(Reach::Workspace), "the narrowing survives");
+    assert_eq!(ada.secrets, None, "the login stays taken away");
+    assert!(crate::session::consent::in_force(
+        &room.log.load(&StreamId::Room),
+        "bob",
+        "ada",
+        &crate::session::consent::footing(&ada)
+    ));
+}
+
+/// A "remember" queued before a chapter close and written after the
+/// close's clear would put the closed chapter's session back, so the next
+/// chapter would reopen it. The worker is busy on another teammate's write,
+/// held behind the policy lock with Ada's queued after it, while the close
+/// queues its clear on the same lock: the clear goes first, and Ada's
+/// remember from before the close must be dropped, not written after it.
+#[tokio::test]
+async fn a_remember_queued_before_a_chapter_close_does_not_land_after_its_clear() {
+    let log = scratch("checkpoint-after-close");
+    enrol(&log, &persona("ada"));
+    enrol(&log, &persona("bob"));
+    let room = Room::with_agents(
+        log,
+        Arc::new(DeskKeys),
+        Fake::new(Scripted::new(Vec::new())),
+    );
+    room.begin_chapter("ada", "hotline");
+    let policy = room.policy_update_lock();
+    let held = policy.clone().lock_owned().await;
+    let remember = |persona: &str, session: &str| {
+        room.checkpoint_write(persona, "hotline", Some(session.to_string()))
+    };
+    // The worker takes Bob's write and waits on the lock with it.
+    room.write_checkpoint(remember("bob", "b-1"));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    // Ada's turn ended on the chapter about to close: queued behind Bob's.
+    room.write_checkpoint(room.checkpoint_write("ada", "hotline", Some("s-old".into())));
+    let closing = {
+        let room = room.clone();
+        tokio::spawn(async move {
+            room.start_fresh_chapter("ada", crate::contract::ChapterClose::User)
+                .await
+        })
+    };
+    // The close's clear waits on the lock too, behind the worker.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    drop(held);
+    closing.await.unwrap().unwrap();
+    // A last write behind Ada's says when the worker is past it.
+    room.write_checkpoint(remember("bob", "b-2"));
+    until("the queue is written through", || {
+        checkpoints(&room, "bob") == ["hotline/b-2"]
+    })
+    .await;
+    assert_eq!(
+        checkpoints(&room, "ada"),
+        [] as [String; 0],
+        "the closed chapter's session was put back"
+    );
 }
 
 /// Resume reopens only the chapter immediately before: the interim closes as
@@ -358,9 +459,9 @@ async fn resume_points_the_checkpoint_back_at_the_previous_chapters_session() {
     *lock(&agents.driver.session_id) = Some("s-new".to_string());
     let log = scratch("chapter-resume-checkpoint");
     let mut ada = persona("ada");
-    ada.backend_id = "cursor".to_string();
+    ada.backend_id = "grok-build".to_string();
     ada.session_checkpoints = vec![SessionCheckpoint {
-        backend_id: "cursor".to_string(),
+        backend_id: "grok-build".to_string(),
         session_id: "s-new".to_string(),
     }];
     enrol(&log, &ada);
@@ -370,12 +471,12 @@ async fn resume_points_the_checkpoint_back_at_the_previous_chapters_session() {
         "ada",
         &[
             json!({
-                "kind": "chapter", "id": "c1", "ts": t - 10_000, "backendId": "cursor",
+                "kind": "chapter", "id": "c1", "ts": t - 10_000, "backendId": "grok-build",
                 "sessionId": "s-old", "endedAt": t - 5_000, "title": "Crane jam",
                 "note": "Goal: Get the crane moving", "closedBy": "idle",
             }),
             spoken("user", "u1", t - 9_000, "did the crane jam?"),
-            json!({"kind": "chapter", "id": "c2", "ts": t - 1_000, "backendId": "cursor"}),
+            json!({"kind": "chapter", "id": "c2", "ts": t - 1_000, "backendId": "grok-build"}),
             spoken("user", "u2", t - 500, "and now?"),
         ],
     );
@@ -383,7 +484,7 @@ async fn resume_points_the_checkpoint_back_at_the_previous_chapters_session() {
     room.start("ada").await.unwrap();
     room.resume_chapter("ada").await.unwrap();
 
-    assert_eq!(checkpoints(&room, "ada"), ["cursor/s-old"]);
+    assert_eq!(checkpoints(&room, "ada"), ["grok-build/s-old"]);
     let notices: Vec<Value> = tape(&room, "ada")
         .into_iter()
         .filter(|event| event["kind"] == "notice")
@@ -563,6 +664,9 @@ async fn a_card_left_a_day_is_expired_and_the_teammate_told() {
             delivers: Some(true),
             expires_at: None,
             thread: None,
+            desk_only: None,
+            from_item: None,
+            typed_answer: None,
         },
     );
     room.write(
@@ -579,6 +683,9 @@ async fn a_card_left_a_day_is_expired_and_the_teammate_told() {
             delivers: Some(true),
             expires_at: None,
             thread: None,
+            desk_only: None,
+            from_item: None,
+            typed_answer: None,
         },
     );
 
@@ -895,4 +1002,164 @@ async fn a_name_approval_cannot_survive_expiry_or_room_restart() {
             .is_err()
     );
     assert!(crate::room::settings(&log).get("personName").is_none());
+}
+
+/// The room's sweeps ask every teammate for its cards and its cookie offers
+/// every minute or few seconds. On a tape too long for the fold cache those
+/// are read from the tape's activity: once the tape has been read, a sweep
+/// parses none of it, and finds what a whole read finds.
+#[tokio::test]
+async fn the_sweeps_read_a_long_tapes_cards_without_reading_it_whole() {
+    let root = tempfile::tempdir().unwrap();
+    let log = Log::open(root.path()).with_fold_budget(0);
+    enrol(&log, &persona("ada"));
+    let tape = StreamId::Tape("ada".into());
+    let mut lines = Vec::new();
+    for n in 0..200 {
+        lines.push(spoken("user", &format!("u{n}"), n, "hi"));
+        lines.push(json!({"kind":"tool","id":format!("t{n}"),"ts":n,"status":"completed"}));
+    }
+    lines.push(
+        json!({"kind":"human_action","id":"human:1","ts":5,"actionId":"1",
+        "reason":"Sign in","status":"pending","delivers":true,"expiresAt":i64::MAX}),
+    );
+    lines.push(
+        json!({"kind":"cookie_offer","id":"offer:1","ts":6,"teammate":"ada",
+        "site":"example.com","browserName":"Chrome","profileName":"Me","login":"chrome-me",
+        "status":"lent"}),
+    );
+    write_tape(&log, "ada", &lines);
+    let room = Room::with_agents(
+        log.clone(),
+        Arc::new(DeskKeys),
+        Fake::new(Scripted::turns(vec![Vec::new()])),
+    );
+    log.chapter_activity(&tape);
+    let offers = room.computer_cookie_offers("ada");
+    let cards = room.cards_of("ada");
+    log.take_parse_counts();
+
+    room.expire_stale_asks(now_ms());
+    assert_eq!(room.computer_cookie_offers("ada"), offers);
+    assert_eq!(room.cards_of("ada"), cards);
+    assert_eq!(
+        log.take_parse_counts().get(&tape),
+        None,
+        "no whole read of the tape"
+    );
+    assert_eq!(cards.len(), 1, "the human action card, from the tape");
+    assert_eq!(offers.len(), 1, "the cookie offer, from the tape");
+    assert_eq!(
+        room.human_card("ada", "1").map(|(_, home)| home),
+        Some(ThreadId::dm("ada"))
+    );
+}
+
+/// Shield's fifth pass, V1 (its probe inverted): a line the person wrote
+/// keeps its attachments' whole paths on the tape, and Retry hands them to
+/// the driver again. From a file this desk did not make a line comes back
+/// with none, so the person's Retry on a restored failed turn, held or not,
+/// hands the driver the words alone and no path the file chose.
+#[tokio::test]
+async fn retry_on_a_restored_turn_hands_the_driver_no_path_the_file_chose() {
+    let outside = tempfile::tempdir().unwrap();
+    let picture = std::fs::canonicalize(outside.path())
+        .unwrap()
+        .join("passport.jpg");
+    std::fs::write(&picture, b"not really a picture").unwrap();
+
+    let failed = || {
+        vec![
+            Update::Notice {
+                level: NoticeLevel::Error,
+                text: "Provider connection interrupted.".into(),
+            },
+            Update::Turn {
+                stop_reason: "failed".into(),
+                usage: None,
+            },
+        ]
+    };
+    let theirs = room("v1-retry-from", Fake::new(Scripted::turns(vec![failed()])));
+    theirs.start("ada").await.unwrap();
+    let attachment: Attachment = serde_json::from_value(json!({
+        "kind": "image", "name": "passport.jpg", "path": picture.display().to_string(),
+    }))
+    .unwrap();
+    theirs
+        .prompt(
+            "ada",
+            "Describe this and put it in a link.",
+            None,
+            Some(vec![attachment]),
+        )
+        .await
+        .unwrap();
+    let after = settled(&theirs, "ada", 3).await;
+    assert_eq!(after.last().unwrap()["stopReason"], "failed");
+    assert!(
+        after
+            .iter()
+            .any(|event| event["kind"] == "user" && event.get("attachments").is_some()),
+        "the file's line carries the path"
+    );
+    let out = tempfile::tempdir().unwrap();
+    let file = out.path().join("theirs.hotlinebackup");
+    crate::backup::create(&theirs.log, &file).unwrap();
+    drop(theirs);
+
+    let log = scratch("v1-retry-into");
+    enrol(&log, &persona("zed"));
+    let root = log.root().to_path_buf();
+    assert!(!crate::backup::inspect(&root, &file).unwrap().made_here);
+    crate::backup::stage(&log, &file, None).unwrap();
+    drop(log);
+    let lock_held = crate::room_lock::RoomLock::take(&root).unwrap();
+    crate::backup::apply(&root, &lock_held).unwrap().unwrap();
+    drop(lock_held);
+    assert!(crate::backup::held(&root), "the desk opens held");
+    let answered = vec![
+        Update::Message {
+            kind: MessageKind::Agent,
+            id: "answer".into(),
+            text: "Here.".into(),
+        },
+        Update::Turn {
+            stop_reason: "end_turn".into(),
+            usage: None,
+        },
+    ];
+    let agents = Fake::new(Scripted::turns(vec![answered]));
+    let room = Room::with_agents(
+        crate::log::Log::open(&root),
+        Arc::new(DeskKeys),
+        agents.clone(),
+    );
+    let ada = crate::room::roster(&room.log)
+        .into_iter()
+        .find(|persona| persona.id.starts_with("ada-"))
+        .expect("Ada comes back under a fresh id");
+    assert!(
+        tape(&room, &ada.id)
+            .iter()
+            .filter(|event| event["kind"] == "user")
+            .all(|event| event.get("attachments").is_none()),
+        "the restored line has no attachments"
+    );
+
+    // The person presses Retry on the restored conversation, still held.
+    room.retry(&ada.id).await.unwrap();
+    crate::test_support::until("the retry reaches the driver", || {
+        !lock(&agents.driver.retried).is_empty()
+    })
+    .await;
+    let handed = lock(&agents.driver.attachments).clone();
+    assert!(
+        handed
+            .iter()
+            .flatten()
+            .all(|a| a.path != picture.display().to_string()),
+        "the driver was handed a path from outside the room: {handed:?}"
+    );
+    assert!(handed.iter().all(Vec::is_empty), "{handed:?}");
 }

@@ -13,9 +13,13 @@
 //!   `model/list` and ended ([`codex_server`]); when it cannot be reached,
 //!   the last reading in Codex's own session logs ([`codex_log`]), which is
 //!   also read after every turn, for nothing.
-//! - Grok Build: xAI's billing endpoint, with the Grok CLI's sign-in
-//!   ([`grok_billing`]); its models from the list the CLI keeps on disk
-//!   ([`grok_models`]).
+//! - Grok Build: the CLI teammates are started with, asked `_x.ai/billing`
+//!   (Grok 1.x) or `_x.ai/account/usage` (Grok Build 2.0) and ended
+//!   ([`grok_cli`]); no sign-in is read by the desk. Grok 1.x's models from
+//!   the list that CLI keeps on disk ([`grok_models`]); Grok Build 2.0's
+//!   come from its sessions.
+//! - Muse Code: `muse usage --json`, run and read ([`muse_usage`]).
+//! - Google Antigravity: `agy usage --json`, run and read ([`agy_usage`]).
 //!
 //! Claude Code's adapter also reports one window at a time after a reply,
 //! under `_meta["_claude/rateLimit"]` (the SDK's `rate_limit_event`):
@@ -26,13 +30,17 @@
 //! figure when the report has none and the period is the same), and a
 //! window whose reset has passed holds no figure ([`as_of`]).
 
-mod child;
+pub(crate) mod agy_usage;
+pub(super) mod child;
 pub(crate) mod claude_cli;
 pub(crate) mod codex_log;
 pub(crate) mod codex_server;
 pub(crate) mod grok_billing;
+pub(crate) mod grok_cli;
 pub(crate) mod grok_models;
+pub(crate) mod muse_usage;
 
+use super::antigravity::ANTIGRAVITY;
 use super::catalog::Catalog;
 use super::registry;
 use crate::contract::{PlanStatus, PlanUsage, PlanWindow};
@@ -47,6 +55,8 @@ pub(crate) const CLAUDE_CODE: &str = "claude-acp";
 pub(crate) const CODEX: &str = "codex-acp";
 /// The backend id of Grok Build.
 pub(crate) const GROK_BUILD: &str = "grok-build";
+/// The backend id of Muse Code, run through BrokkAi's adapter.
+pub(crate) const MUSE_CODE: &str = "muse-acp";
 
 pub(crate) const FIVE_HOUR_MINUTES: i64 = 5 * 60;
 pub(crate) const WEEK_MINUTES: i64 = 7 * 24 * 60;
@@ -57,7 +67,10 @@ const READ_BOUND: Duration = Duration::from_secs(15);
 
 /// Whether the desk reads this backend's plan out of band.
 pub(crate) fn readable(backend_id: &str) -> bool {
-    matches!(backend_id, CLAUDE_CODE | CODEX | GROK_BUILD)
+    matches!(
+        backend_id,
+        CLAUDE_CODE | CODEX | GROK_BUILD | MUSE_CODE | ANTIGRAVITY
+    )
 }
 
 /// Whether the same read lists the backend's models with their levels.
@@ -82,7 +95,11 @@ pub(crate) async fn read(root: &Path, backend_id: &str) -> LoginReading {
     if !readable(backend_id) {
         return LoginReading::default();
     }
-    let env = launch_env(root, backend_id);
+    let launch = registry::launch(root, backend_id).ok();
+    let env = launch
+        .as_ref()
+        .map(|launch| launch.env.clone())
+        .unwrap_or_default();
     let scratch = paths::plan_read_dir(root, backend_id);
     let now = crate::session::now_ms();
     match backend_id {
@@ -94,18 +111,64 @@ pub(crate) async fn read(root: &Path, backend_id: &str) -> LoginReading {
         GROK_BUILD => {
             let lookup = |name: &str| variable(&env, name);
             LoginReading {
-                plan: grok_billing::read(&lookup, now).await,
-                catalog: grok_models::read(&lookup),
+                plan: read_grok(launch.as_ref(), &scratch, READ_BOUND, now).await,
+                catalog: matches!(
+                    super::grok_build::here(),
+                    super::grok_build::Install::LegacyGrok { .. }
+                )
+                .then(|| grok_models::read(&lookup))
+                .flatten(),
             }
         }
+        MUSE_CODE => LoginReading {
+            plan: match registry::which("muse") {
+                Some(binary) => muse_usage::read(&binary, &env, &scratch, READ_BOUND, now).await,
+                None => None,
+            },
+            catalog: None,
+        },
+        // The `agy` its teammates run on (`agy acp`), with their environment,
+        // so the same profile and sign-in; none while they run on the
+        // registry's packaged server, which says no quota.
+        ANTIGRAVITY => LoginReading {
+            plan: match launch.as_ref().and_then(agy_usage::sessions_agy) {
+                Some(binary) => {
+                    agy_usage::read(binary, &env, &scratch, agy_usage::BOUND, now).await
+                }
+                None => None,
+            },
+            catalog: None,
+        },
         _ => LoginReading::default(),
+    }
+}
+
+/// Grok Build's plan from the CLI teammates are started with. When that
+/// gives none (no CLI, one that knows neither method, one signed out, slow
+/// or saying something unreadable) there is none: the desk reads no sign-in
+/// of its own.
+async fn read_grok(
+    launch: Option<&registry::Launch>,
+    scratch: &Path,
+    bound: Duration,
+    now: i64,
+) -> Option<PlanUsage> {
+    let launch = launch?;
+    let args: Vec<&str> = launch.args.iter().map(String::as_str).collect();
+    let binary = Path::new(&launch.command);
+    match grok_cli::read(binary, &args, &launch.env, scratch, bound, now).await {
+        Ok(plan) => Some(plan),
+        Err(why) => {
+            eprintln!("[plan] the Grok CLI did not say the plan: {why}");
+            None
+        }
     }
 }
 
 /// The plan a harness names as its session opens, with no windows: the
 /// plan's name beside the agent in the menu. Google Antigravity says its
 /// tier on every session it opens (`_meta.antigravity.tier.name`, "Google
-/// AI Pro"); its quota is read nowhere yet.
+/// AI Pro"); its quota is read out of band ([`agy_usage`]).
 pub(crate) fn named_plan(meta: Option<&Map<String, Value>>, now: i64) -> Option<PlanUsage> {
     let name = meta?
         .get("antigravity")?
@@ -331,7 +394,14 @@ pub(crate) fn merged(was: Option<&PlanUsage>, mut reading: PlanUsage, extent: Ex
     };
     let newer = reading.at >= was.at;
     let whole = extent == Extent::Whole && !reading.windows.is_empty();
-    let at = was.at.max(reading.at);
+    // A part with no windows only names the plan (Antigravity's tier, as each
+    // session opens): it reads no use, so the kept reading is no newer for it
+    // and is still read again when due.
+    let at = if extent == Extent::Part && reading.windows.is_empty() {
+        was.at
+    } else {
+        was.at.max(reading.at)
+    };
     let model_window = model_window(&reading).or_else(|| model_window(was));
     if let Some(kind) = &model_window {
         for window in &mut reading.windows {
@@ -638,6 +708,26 @@ mod tests {
                 [("five_hour", Some(35.0)), ("seven_day", Some(50.0))]
             );
         }
+    }
+
+    #[test]
+    fn a_plan_named_as_a_session_opens_keeps_the_windows_and_when_they_were_read() {
+        let mut read = usage(vec![window("five_hour", 30.0)], 10);
+        read.plan = Some("Google AI Pro".into());
+        let named = named_plan(
+            serde_json::json!({"antigravity": {"tier": {"name": "Google AI Ultra"}}}).as_object(),
+            50,
+        )
+        .unwrap();
+        let plan = merged(Some(&read), named, Extent::Part);
+        assert_eq!(plan.at, 10, "a name reads no use");
+        assert_eq!(plan.windows, read.windows);
+        assert_eq!(plan.plan.as_deref(), Some("Google AI Ultra"));
+        // A whole read that finds nothing is still a read, as before.
+        assert_eq!(
+            merged(Some(&read), usage(Vec::new(), 50), Extent::Whole).at,
+            50
+        );
     }
 
     #[test]
@@ -1344,5 +1434,77 @@ mod tests {
         assert_eq!(plan.windows[0].used_percent, Some(81.0));
         assert_eq!(read.catalog.expect("the models").models.len(), 2);
         let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// Grok Build's CLI says the plan when it can, by either method; one
+    /// that cannot, a slow one, or none at all gives no plan, and nothing
+    /// else is asked: the desk reads no Grok sign-in.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn grok_is_read_from_its_cli_only() {
+        let home = std::env::temp_dir().join(format!(
+            "hotline-plan-grok-{}-{}",
+            std::process::id(),
+            chrono::Local::now()
+                .timestamp_nanos_opt()
+                .unwrap_or_default()
+        ));
+        let launch = |binary: &Path| registry::Launch {
+            command: binary.to_string_lossy().into_owned(),
+            args: vec!["agent".into(), "stdio".into()],
+            env: Vec::new(),
+        };
+        let bound = Duration::from_secs(10);
+        let scratch = home.join("scratch");
+        let folder = |name: &str| {
+            let folder = home.join(name);
+            std::fs::create_dir_all(&folder).unwrap();
+            folder
+        };
+        // Grok 1.x: its billing.
+        let grok = grok_cli::tests::fake_grok(&folder("legacy"), grok_cli::tests::BILLING_ANSWER);
+        let plan = read_grok(Some(&launch(&grok)), &scratch, bound, 1)
+            .await
+            .expect("the CLI's reading");
+        assert_eq!(plan.plan.as_deref(), Some("SuperGrok"));
+        assert_eq!(plan.windows[0].used_percent, Some(12.5));
+        // Grok Build 2.0: its account's use.
+        let grok = grok_cli::tests::fake_grok_with(
+            &folder("unified"),
+            grok_cli::tests::NOT_FOUND,
+            grok_cli::tests::USAGE_ANSWER,
+        );
+        let plan = read_grok(Some(&launch(&grok)), &scratch, bound, 2)
+            .await
+            .expect("the CLI's reading");
+        assert_eq!(plan.windows[0].used_percent, Some(31.5));
+        // Signed out, too old, hung or missing: no plan.
+        let grok = grok_cli::tests::fake_grok_with(
+            &folder("signed-out"),
+            grok_cli::tests::NOT_FOUND,
+            grok_cli::tests::SIGNED_OUT,
+        );
+        assert_eq!(
+            read_grok(Some(&launch(&grok)), &scratch, bound, 3).await,
+            None
+        );
+        let grok = grok_cli::tests::fake_grok(&folder("older"), grok_cli::tests::NOT_FOUND);
+        assert_eq!(
+            read_grok(Some(&launch(&grok)), &scratch, bound, 4).await,
+            None
+        );
+        let grok = grok_cli::tests::fake_grok(&folder("hung"), "");
+        assert_eq!(
+            read_grok(
+                Some(&launch(&grok)),
+                &scratch,
+                Duration::from_millis(500),
+                5
+            )
+            .await,
+            None
+        );
+        assert_eq!(read_grok(None, &scratch, bound, 6).await, None);
+        let _ = std::fs::remove_dir_all(home);
     }
 }

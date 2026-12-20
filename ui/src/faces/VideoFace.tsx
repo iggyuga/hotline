@@ -114,7 +114,7 @@ function ClipVideo({
 		let gone = false;
 		avatarUrl(personaId, clip.hash, readClip).then(
 			(next) => {
-				if (!gone) setUrl(next);
+				if (!gone) setUrl(next.url);
 			},
 			() => {},
 		);

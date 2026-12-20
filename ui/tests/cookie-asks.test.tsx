@@ -19,6 +19,9 @@ const pending: Ask = {
 /** Every card the file renders is its own: answers in flight are kept by card across the file. */
 let key = 0;
 
+/** What `computer.status` answers the card: today's computer unless a test says otherwise. */
+let computer: Record<string, unknown> = { state: "running" };
+
 async function rig() {
 	const { teardown } = installDom({ ResizeObserver: class { observe() {} disconnect() {} } });
 	const { act } = await import("react");
@@ -27,6 +30,8 @@ async function rig() {
 	const { wire } = await import("../src/wire");
 	const calls: { cmd: string; params: unknown }[] = [];
 	const command = spyOn(wire, "command").mockImplementation((async (cmd: string, params: unknown) => {
+		// Open Browser asks what the computer is before it opens anything.
+		if (cmd === "computer.status") return computer;
 		calls.push({ cmd, params });
 		return null;
 	}) as typeof wire.command);
@@ -123,6 +128,24 @@ test("Open Browser answers, then opens the teammate's computer screen", async ()
 	}
 });
 
+test("on a protected computer Open Browser requests the teammate's site screen", async () => {
+	computer = { state: "running", protection: "protected" };
+	const view = await rig();
+	const viewer = await import("../src/components/RemoteBrowser");
+	const openSite = spyOn(viewer, "openSiteScreen").mockImplementation(() => {});
+	try {
+		await view.render(pending);
+		await view.click("Open Browser");
+		expect(view.calls).toEqual([{ cmd: "computer.cookies.answer", params: { personaId: "kit", id: view.id(), answer: "open_browser" } }]);
+		expect(openSite.mock.calls).toEqual([["kit", "Kit", pending.site]]);
+		expect(view.screens()).toBe(0);
+	} finally {
+		openSite.mockRestore();
+		computer = { state: "running" };
+		await view.done();
+	}
+});
+
 test("Sign In opens the secure fields in this same card, saves to Secrets by default, and clears what was typed", async () => {
 	const view = await rig();
 	const field = (name: string) => view.container.querySelector<HTMLInputElement>(`[name="${name}"]`);
@@ -201,7 +224,7 @@ test("Settings › Computer has no offers switch, Sites list or Never, and reads
 	document.body.append(container);
 	const root = createRoot(container);
 	try {
-		await act(async () => root.render(<ComputerSection runtime={null} image={null} onRuntime={() => {}} onImage={() => {}} />));
+		await act(async () => root.render(<ComputerSection runtime={null} image={null} onRuntime={() => {}} onImage={async () => true} />));
 		expect(container.textContent).not.toMatch(/Offer your browser cookies|sign-in offers|Sites:|Never for this site/);
 		expect(calls.some((cmd) => cmd.startsWith("computer.cookies"))).toBe(false);
 	} finally {

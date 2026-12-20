@@ -43,6 +43,12 @@ type ThreadState = {
 	pulling: Pulling | null;
 	/** Older lines are on the desk that this window has not loaded yet. */
 	more: boolean;
+	/**
+	 * Why the desk would not open this thread's subscription, while it stays
+	 * unopened: what is shown is not live. Asked for again when the connection
+	 * next opens, and cleared by the snapshot that answers it.
+	 */
+	refused: string | null;
 };
 
 /** A thread's words arriving: the one live delta every kind is sent. */
@@ -62,9 +68,10 @@ export type Fold =
 	| { type: "words"; deltas: ThreadDelta[] }
 	| { type: "page"; events: TranscriptEvent[]; more: boolean }
 	| { type: "pull"; pulling: Pulling | null }
+	| { type: "refused"; reason: string }
 	| { type: "left" };
 
-export const NOTHING_YET: Held = { events: [], streaming: [], loaded: false, pulling: null, more: false, older: [], olderMore: false };
+export const NOTHING_YET: Held = { events: [], streaming: [], loaded: false, pulling: null, more: false, refused: null, older: [], olderMore: false };
 
 /**
  * The one place a thread's state changes, whatever its kind: a snapshot (a
@@ -83,7 +90,7 @@ export function reduceThread(held: Held, fold: Fold): Held {
 			const inWindow = new Set(window.map((one) => one.id));
 			const older = held.older.filter((one) => !inWindow.has(one.id));
 			const more = older.length > 0 ? held.olderMore : window.length >= WINDOWED;
-			return { ...held, events: [...older, ...window], streaming: [], pulling: null, loaded: true, more, older };
+			return { ...held, events: [...older, ...window], streaming: [], pulling: null, loaded: true, more, older, refused: null };
 		}
 		case "event":
 			// The durable line has landed, so the bubble Hotline was drawing
@@ -98,10 +105,12 @@ export function reduceThread(held: Held, fold: Fold): Held {
 				streaming: fold.item.kind === "turn" ? [] : settle(held.streaming, fold.item),
 			};
 		case "words": {
-			if (fold.deltas.length === 0) return held;
 			let streaming = held.streaming;
-			for (const delta of fold.deltas) streaming = append(streaming, delta);
-			return { ...held, streaming };
+			for (const delta of fold.deltas) {
+				if (alreadyWritten(held.events, streaming, delta.messageId)) continue;
+				streaming = append(streaming, delta);
+			}
+			return streaming === held.streaming ? held : { ...held, streaming };
 		}
 		case "page": {
 			const known = new Set(held.events.map((one) => one.id));
@@ -110,6 +119,8 @@ export function reduceThread(held: Held, fold: Fold): Held {
 		}
 		case "pull":
 			return { ...held, pulling: fold.pulling };
+		case "refused":
+			return held.refused === fold.reason ? held : { ...held, refused: fold.reason };
 		case "left": {
 			// Kept for the next visit, but what was mid-stream is no longer
 			// known. And of its lines, only the window a visit opens on: the
@@ -118,10 +129,11 @@ export function reduceThread(held: Held, fold: Fold): Held {
 			// each thread left behind, and coming back opens on the last
 			// lines whatever was loaded. The way up asks the desk for them
 			// again, a page at a time.
+			// A refusal was the subscription's, and it is gone.
 			if (held.older.length > 0) {
-				return { ...held, events: held.events.slice(held.older.length), older: [], olderMore: false, more: true, streaming: [], pulling: null };
+				return { ...held, events: held.events.slice(held.older.length), older: [], olderMore: false, more: true, streaming: [], pulling: null, refused: null };
 			}
-			return held.streaming.length > 0 || held.pulling !== null ? { ...held, streaming: [], pulling: null } : held;
+			return held.streaming.length > 0 || held.pulling !== null || held.refused !== null ? { ...held, streaming: [], pulling: null, refused: null } : held;
 		}
 	}
 }
@@ -260,6 +272,10 @@ export class ThreadStore {
 				this.queued.push({ type: "words", deltas: [delta] });
 				this.frame ??= requestAnimationFrame(this.flush);
 			},
+			refused: (reason) => {
+				this.flush();
+				this.apply({ type: "refused", reason });
+			},
 		});
 	}
 
@@ -328,9 +344,9 @@ function visibleThread(previous: ThreadState, held: Held): ThreadState {
 	});
 	const streaming = projected.length === previous.streaming.length && projected.every((one, index) => one === previous.streaming[index])
 		? previous.streaming : projected;
-	const { events, loaded, pulling, more } = held;
-	if (events === previous.events && streaming === previous.streaming && loaded === previous.loaded && pulling === previous.pulling && more === previous.more) return previous;
-	return { events, streaming, loaded, pulling, more };
+	const { events, loaded, pulling, more, refused } = held;
+	if (events === previous.events && streaming === previous.streaming && loaded === previous.loaded && pulling === previous.pulling && more === previous.more && refused === previous.refused) return previous;
+	return { events, streaming, loaded, pulling, more, refused };
 }
 
 const stores = new Map<string, ThreadStore>();
@@ -414,9 +430,30 @@ export function useThread(id: ThreadId | null): ThreadHandle {
 	);
 }
 
-/** A card in any thread is answered the same way: by naming the thread and the card. */
-export function answerCard(thread: ThreadId, answer: ThreadAnswer): Promise<null> {
-	return wireFor(activeDeskId() ?? "").command("thread.answer", { thread, answer });
+/**
+ * A card in any thread is answered the same way: by naming the thread and
+ * the card, on the desk whose thread it is, the one on screen unless said.
+ */
+export function answerCard(thread: ThreadId, answer: ThreadAnswer, deskId: string = activeDeskId() ?? ""): Promise<null> {
+	return wireFor(deskId).command("thread.answer", { thread, answer });
+}
+
+/**
+ * Reads one desk's thread from outside a component, sharing the store its
+ * panes read (`storeFor`): `onChange` hears each move, `events` says what
+ * it holds now, and `stop` lets it go as a pane unmounting does.
+ */
+export function watchThread(deskId: string, id: ThreadId, onChange: () => void): { events(): readonly TranscriptEvent[]; stop(): void } {
+	const store = storeFor(deskId, id);
+	const unsubscribe = store.subscribe(onChange);
+	store.acquire();
+	return {
+		events: () => store.state.events,
+		stop: () => {
+			unsubscribe();
+			store.release();
+		},
+	};
 }
 
 /**
@@ -437,6 +474,7 @@ function watchWhenOpen<Item, Ephemeral = never>(
 		snapshot(items: Item[]): void;
 		event(item: Item): void;
 		ephemeral?(frame: Ephemeral): void;
+		refused?(reason: string): void;
 	},
 ): () => void {
 	let unsub: (() => void) | undefined;
@@ -448,6 +486,11 @@ function watchWhenOpen<Item, Ephemeral = never>(
 		stop();
 		unsub?.();
 	};
+}
+
+/** What a conversation says while the desk will not open it: a few words, and the desk's reason. */
+export function notUpdating(reason: string | null): string | null {
+	return reason === null ? null : `This conversation isn't updating. ${reason}`;
 }
 
 function foldById(items: TranscriptEvent[]): TranscriptEvent[] {
@@ -503,6 +546,21 @@ export function settle(live: Streaming[], item: TranscriptEvent): Streaming[] {
 		break;
 	}
 	return next;
+}
+
+/**
+ * Whether words for this message come after its line was written. The desk
+ * sends a thread's words and its lines on two channels and its socket takes
+ * whichever is ready first, so a reply's last words can land after the reply
+ * and after its turn's end. The line holds every word they carried; drawn,
+ * they would be the reply a second time, under the written bubbles' ids, at
+ * the bottom of the conversation until the next turn ended. Words still
+ * streaming have no line yet (it settles them as it lands), so only a
+ * message's first words are looked up.
+ */
+function alreadyWritten(events: TranscriptEvent[], streaming: Streaming[], messageId: string): boolean {
+	if (streaming.some((one) => one.messageId === messageId)) return false;
+	return events.some((one) => one.id === messageId);
 }
 
 /** Words arriving become a bubble of the kind they are, keyed by the id the real line will carry. */

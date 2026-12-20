@@ -1,5 +1,5 @@
 import { describe, expect, test } from "bun:test";
-import { elapsedShare, gaugeLabel, gaugeWindows, nameColumn, nearLimit, paceTick, planAccount, planAsOf, resetShort, resetText, rolledOver, runsOutAt, runwayText, shortName, shownWindows, windowName, windowNote, windowUse } from "../src/plan";
+import { elapsedShare, gaugeLabel, gaugeWindows, planPools, nameColumn, nearLimit, paceTick, planAccount, planAsOf, resetShort, resetText, rolledOver, runsOutAt, runwayText, shortName, shownWindows, windowName, windowNote, windowUse } from "../src/plan";
 import type { PlanWindow } from "../src/generated/contract";
 
 describe("a plan's limits", () => {
@@ -9,6 +9,23 @@ describe("a plan's limits", () => {
 		expect(windowUse({ kind: "seven_day", usedPercent: 61.4, status: "allowed" })).toBe("61%");
 		expect(windowUse({ kind: "seven_day", status: "warning" })).toBe("near the limit");
 		expect(windowUse({ kind: "five_hour", usedPercent: 100, status: "limited" })).toBe("limit reached");
+	});
+
+	test("the main meter prefers the weekly window, then the month or longest window", () => {
+		const five: PlanWindow = { kind: "five_hour", usedPercent: 9, status: "allowed", windowMinutes: 300 };
+		const week: PlanWindow = { kind: "seven_day", usedPercent: 39, status: "allowed", windowMinutes: 10_080 };
+		const opus: PlanWindow = { kind: "seven_day_opus", usedPercent: 85, status: "allowed", windowMinutes: 10_080 };
+		const month: PlanWindow = { kind: "monthly", usedPercent: 12, status: "allowed", windowMinutes: 43_200 };
+		// The first dial's outer ring, else its only one when the login has no longer window.
+		const main = (windows: PlanWindow[]) => {
+			const first = planPools({ at: 1, windows })[0];
+			return (first?.long ?? first?.short)?.kind;
+		};
+		expect(main([five, opus, week])).toBe("seven_day");
+		expect(main([month, five])).toBe("monthly");
+		expect(main([five])).toBe("five_hour");
+		expect(main([five, opus])).toBe("seven_day_opus");
+		expect(main([{ kind: "overage", usedPercent: 3, status: "allowed" }])).toBeUndefined();
 	});
 
 	test("the band gauge's outer ring is the weekly window, else the longest, and its inner the 5-hour", () => {
@@ -67,6 +84,20 @@ describe("a plan's limits", () => {
 			{ kind: "five_hour", usedPercent: 12, status: "allowed" },
 			{ kind: "seven_day", status: "allowed" },
 		]);
+	});
+
+	test("a limit an Antigravity refusal said is reached is one full ring and one line, with its reset and no weekly dash", () => {
+		const reached: PlanWindow = { kind: "limit", status: "limited", resetsAt: Date.now() + 3 * 3_600_000 };
+		const plan = { at: 1, plan: "Google AI Pro", windows: [reached] };
+		expect(shownWindows(plan)).toEqual([reached]);
+		expect(gaugeWindows(plan)).toEqual([reached]);
+		expect(windowName(reached)).toBe("Limit");
+		expect(windowUse(reached)).toBe("limit reached");
+		expect(nearLimit(plan)).toBe(true);
+		expect(runwayText(reached)).toBeUndefined();
+		expect(planAccount(plan)).toBe("Google AI Pro subscription");
+		// A plan only named shows no gauge, as before.
+		expect(gaugeWindows({ at: 1, plan: "Google AI Pro", windows: [] })).toEqual([]);
 	});
 
 	test("a model's own window is named by its model, and a month is a line of its own", () => {

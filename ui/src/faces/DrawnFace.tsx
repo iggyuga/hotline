@@ -15,7 +15,7 @@ const pictures = new Map<string, string>();
 function drawingText(personaId: string, hash: string): Promise<string> {
 	let text = texts.get(hash);
 	if (text === undefined) {
-		text = avatarUrl(personaId, hash, readDrawing).then((url) => fetch(url).then((response) => response.text()));
+		text = avatarUrl(personaId, hash, readDrawing).then((picture) => fetch(picture.url).then((response) => response.text()));
 		texts.set(hash, text);
 		text.catch(() => texts.delete(hash));
 	}

@@ -127,6 +127,24 @@ fn disposition_keeps_fast_mode_and_its_reason() {
     assert_eq!(codex.configs[0].id, "fast-mode");
     assert_eq!(codex.configs[0].current_id.as_deref(), Some("on"));
     assert_eq!(codex.configs[0].note, None);
+
+    // Codex's adapter from 2.x files it under a category of its own, `speed`.
+    let speed = select_config(
+        "fast-mode",
+        "Fast mode",
+        acp::SessionConfigOptionCategory::Other("speed".to_string()),
+        "off",
+        &[("on", "On"), ("off", "Off")],
+    )
+    .description(Some("1.5x speed, increased usage".to_string()));
+    let codex = Disposition::of(None, Some(&[speed]));
+    assert_eq!(codex.configs.len(), 1);
+    assert_eq!(codex.configs[0].id, "fast-mode");
+    assert_eq!(
+        codex.configs[0].category,
+        Some(crate::contract::SessionConfigCategory::Fast)
+    );
+    assert_eq!(codex.configs[0].current_id.as_deref(), Some("off"));
 }
 
 /// Cursor's parameterized picker: its context is a setting of its own, its
@@ -382,6 +400,14 @@ fn offered_configs(model: &str, effort: &str) -> Vec<acp::SessionConfigOption> {
 fn agent_that_records_settings(
     asked: Arc<Mutex<Vec<String>>>,
 ) -> impl std::future::Future<Output = ()> + Send + 'static {
+    agent_recording(asked, true)
+}
+
+/// [`agent_that_records_settings`], listing its modes or none.
+fn agent_recording(
+    asked: Arc<Mutex<Vec<String>>>,
+    lists_modes: bool,
+) -> impl std::future::Future<Output = ()> + Send + 'static {
     let transport = agent_pipes();
     async move {
         let configs = Arc::new(Mutex::new(("opus".to_string(), "medium".to_string())));
@@ -390,7 +416,7 @@ fn agent_that_records_settings(
         let mode_asked = asked.clone();
         let prompt_asked = asked;
         let running = agent_client_protocol::Agent
-            .builder()
+            .v1()
             .name("recording")
             .on_receive_request(
                 async move |request: InitializeRequest, responder, _cx| {
@@ -405,20 +431,19 @@ fn agent_that_records_settings(
                     let configs = configs.clone();
                     async move {
                         let (model, effort) = configs.lock().unwrap().clone();
-                        responder.respond(
-                            NewSessionResponse::new(SessionId::new("recorded"))
-                                .modes(SessionModeState::new(
-                                    acp::SessionModeId::new("default"),
-                                    vec![
-                                        SessionMode::new(
-                                            acp::SessionModeId::new("default"),
-                                            "Default",
-                                        ),
-                                        SessionMode::new(acp::SessionModeId::new("plan"), "Plan"),
-                                    ],
-                                ))
-                                .config_options(offered_configs(&model, &effort)),
-                        )
+                        let opened = NewSessionResponse::new(SessionId::new("recorded"))
+                            .config_options(offered_configs(&model, &effort));
+                        responder.respond(if lists_modes {
+                            opened.modes(SessionModeState::new(
+                                acp::SessionModeId::new("default"),
+                                vec![
+                                    SessionMode::new(acp::SessionModeId::new("default"), "Default"),
+                                    SessionMode::new(acp::SessionModeId::new("plan"), "Plan"),
+                                ],
+                            ))
+                        } else {
+                            opened
+                        })
                     }
                 },
                 agent_client_protocol::on_receive_request!(),
@@ -486,6 +511,95 @@ fn agent_that_records_settings(
             eprintln!("the recording agent ended: {error}");
         }
     }
+}
+
+/// An agent that lists no modes has none: it is sent no mode id, whatever
+/// the record holds, and its own default stands.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_agent_that_lists_no_modes_is_sent_no_mode_id() {
+    let held = room("no-modes-room");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let root = scratch("no-modes");
+    let driver = ChildAgent::new(
+        root.clone(),
+        "claude-acp".to_string(),
+        "you are Ada".to_string(),
+        TeammateTools::new(&held, "no-modes"),
+    );
+    tokio::spawn(agent_recording(asked.clone(), false));
+    let mut ada = persona(&scratch_cwd(), Vec::new());
+    ada.id = "no-modes".to_string();
+    ada.backend_id = "claude-acp".to_string();
+    ada.mode_id = Some("bypassPermissions".to_string());
+    let started = driver.handshake(&ada, client_transport()).await.unwrap();
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|one| !one.starts_with("mode = ")),
+        "{:?}",
+        asked.lock().unwrap()
+    );
+    assert_eq!(started.current_mode_id, None);
+}
+
+/// Grok Build's Always approve is Hotline's own mode, not one the session
+/// lists: a teammate in it whose session lists no modes is still started
+/// with the flag, is shown in Always approve (beside Ask first, its way
+/// back), and is sent no mode id, since a launch mode is never asked of a
+/// session.
+#[tokio::test(flavor = "multi_thread")]
+async fn grok_build_in_always_approve_with_no_listed_modes_starts_with_the_flag_and_is_sent_no_mode_id()
+ {
+    use crate::driver::acp::modes::{self, ASK_FIRST, RUN_EVERYTHING};
+    let held = room("grok-always-room");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let driver = ChildAgent::new(
+        scratch("grok-always"),
+        "grok-build".to_string(),
+        "you are Ada".to_string(),
+        TeammateTools::new(&held, "grok-always"),
+    );
+    tokio::spawn(agent_recording(asked.clone(), false));
+    let mut ada = persona(&scratch_cwd(), Vec::new());
+    ada.id = "grok-always".to_string();
+    ada.backend_id = "grok-build".to_string();
+    ada.mode_id = Some(RUN_EVERYTHING.to_string());
+    let launch = modes::launch_for(
+        "grok-build",
+        ada.mode_id.as_deref(),
+        crate::driver::acp::registry::Launch {
+            command: "grok".into(),
+            args: vec!["agent".into(), "stdio".into()],
+            env: Vec::new(),
+        },
+    );
+    assert_eq!(launch.args, ["agent", "--always-approve", "stdio"]);
+    *lock(&driver.launch) = Some(launch);
+    let started = driver.handshake(&ada, client_transport()).await.unwrap();
+    assert_eq!(started.current_mode_id.as_deref(), Some(RUN_EVERYTHING));
+    assert_eq!(
+        started
+            .modes
+            .iter()
+            .map(|mode| mode.id.as_str())
+            .collect::<Vec<_>>(),
+        [ASK_FIRST, RUN_EVERYTHING]
+    );
+    assert_eq!(
+        crate::driver::Driver::launched_mode(&driver).as_deref(),
+        Some(RUN_EVERYTHING)
+    );
+    assert!(
+        asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|one| !one.starts_with("mode = ")),
+        "{:?}",
+        asked.lock().unwrap()
+    );
 }
 
 /// What a teammate chose while it was not running is put on the session
@@ -659,4 +773,113 @@ async fn a_subagents_one_model_picker_never_narrows_the_teammates() {
         ["opus", "sonnet", "haiku"]
     );
     assert_eq!(session.info.current_model_id, "opus");
+}
+
+/// Muse's own session lists a mode and a model and no effort: Hotline's
+/// launch effort stands beside them at the level the launch says, is kept
+/// for the agent at Auto, and is never set on the session. A whole set of
+/// settings sent again keeps it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_muse_session_shows_the_effort_it_was_started_at() {
+    use super::super::efforts::{AUTO, LAUNCH_EFFORT, launch_for};
+    let held = room("muse-effort-room");
+    let root = scratch("muse-effort");
+    let driver = ChildAgent::new(
+        root.clone(),
+        "muse-acp".to_string(),
+        "you are Ada".to_string(),
+        TeammateTools::new(&held, "muse-effort"),
+    );
+    tokio::spawn(scripted_agent(Heard::default(), false));
+    let mut ada = persona(&scratch_cwd(), Vec::new());
+    ada.id = "muse-effort".to_string();
+    ada.backend_id = "muse-acp".to_string();
+    ada.effort_id = Some("max".to_string());
+    let launch = launch_for(
+        "muse-acp",
+        ada.effort_id.as_deref(),
+        false,
+        registry::Launch {
+            command: "muse".into(),
+            args: vec!["acp".into()],
+            env: Vec::new(),
+        },
+    );
+    assert_eq!(launch.args, ["acp", "-c", "reasoning_effort=\"max\""]);
+    *lock(&driver.launch) = Some(launch);
+    let started = driver.handshake(&ada, client_transport()).await.unwrap();
+
+    let effort = started
+        .configs
+        .iter()
+        .find(|config| config.id == LAUNCH_EFFORT)
+        .expect("Muse is offered an effort");
+    assert_eq!(effort.current_id.as_deref(), Some("max"));
+    assert_eq!(effort.options.len(), 9);
+    let offer = super::super::models::offer(&root, "muse-acp").expect("the offer is kept");
+    assert_eq!(offer.configs.len(), 1);
+    assert_eq!(offer.configs[0].id, LAUNCH_EFFORT);
+    assert_eq!(offer.configs[0].current_id.as_deref(), Some(AUTO));
+
+    // Never sent to the agent: it is changed by starting again.
+    assert!(driver.set_config(LAUNCH_EFFORT, "low").await.is_err());
+    assert_eq!(
+        lock(&driver.live.session).info.configs[0]
+            .current_id
+            .as_deref(),
+        Some("max")
+    );
+
+    // The agent's whole set again, with no effort in it: the launch's stays.
+    translate(
+        &driver.live,
+        SessionUpdate::ConfigOptionUpdate(acp::ConfigOptionUpdate::new(vec![select_config(
+            "model",
+            "Model",
+            acp::SessionConfigOptionCategory::Model,
+            "muse-ember-1.0",
+            &[("muse-wonder-1.0", "Wonder"), ("muse-ember-1.0", "Ember")],
+        )])),
+    )
+    .await;
+    let session = lock(&driver.live.session);
+    assert_eq!(session.info.current_model_id, "muse-ember-1.0");
+    assert_eq!(session.info.configs.len(), 1);
+    assert_eq!(session.info.configs[0].id, LAUNCH_EFFORT);
+    assert_eq!(session.info.configs[0].current_id.as_deref(), Some("max"));
+}
+
+/// A Muse whose session lists an effort of its own keeps its own: no launch
+/// effort is offered, and the teammate's effort is set on the session as
+/// any agent's is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_muse_that_lists_its_own_effort_is_set_on_it() {
+    let held = room("muse-own-room");
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let root = scratch("muse-own");
+    let driver = ChildAgent::new(
+        root.clone(),
+        "muse-acp".to_string(),
+        "you are Ada".to_string(),
+        TeammateTools::new(&held, "muse-own"),
+    );
+    tokio::spawn(agent_that_records_settings(asked.clone()));
+    let mut ada = persona(&scratch_cwd(), Vec::new());
+    ada.id = "muse-own".to_string();
+    ada.backend_id = "muse-acp".to_string();
+    ada.effort_id = Some("high".to_string());
+    let started = driver.handshake(&ada, client_transport()).await.unwrap();
+    assert_eq!(
+        started
+            .configs
+            .iter()
+            .map(|config| config.id.as_str())
+            .collect::<Vec<_>>(),
+        ["reasoning"]
+    );
+    assert_eq!(*asked.lock().unwrap(), ["reasoning = high"]);
+    // Its next start adds nothing to the launch.
+    assert!(super::super::efforts::listed_by_agent(
+        super::super::models::offer(&root, "muse-acp").as_ref()
+    ));
 }

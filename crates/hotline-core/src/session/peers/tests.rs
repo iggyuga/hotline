@@ -1,8 +1,10 @@
-//! Two teammates talking, driven by the scripted driver.
+//! Two teammates reaching each other, driven by the scripted driver.
 //!
-//! Nothing here reaches a model. What is under test is what an ask needs and
-//! leaves behind: the person's grant, the thread both sides share, the
-//! receipts on it, and what each side hears.
+//! Nothing here reaches a model. What is under test is what an item needs to
+//! land in a colleague's inbox: nothing between equals or down in access, and
+//! up in access the person's card, how long its answer lasts and whom it
+//! covers; and the receipts a pair's thread from before the inbox still
+//! moves.
 
 use super::*;
 use crate::driver::{MessageKind, Update};
@@ -22,16 +24,27 @@ fn room(name: &str, agents: Arc<Fake>) -> Arc<Room> {
     Room::with_agents(log, Arc::new(DeskKeys), agents)
 }
 
-/// A pair in the ordinary workspace reach, so an ask needs the person's
-/// grant.
-fn workspace_room(name: &str, agents: Arc<Fake>) -> Arc<Room> {
+/// Ada with its own folders and Bob with the whole machine, so Ada's
+/// requests to Bob go up in access and need the person's word, and Bob's to
+/// Ada go down and need none.
+fn up_room(name: &str, agents: Arc<Fake>) -> Arc<Room> {
+    reach_room(name, agents, None, Some(crate::contract::Reach::Machine))
+}
+
+fn reach_room(
+    name: &str,
+    agents: Arc<Fake>,
+    ada_reach: Option<crate::contract::Reach>,
+    bob_reach: Option<crate::contract::Reach>,
+) -> Arc<Room> {
     let log = scratch(name);
     let mut ada = persona("ada");
-    ada.reach = None;
+    ada.name = "Ada".to_string();
+    ada.reach = ada_reach;
     enrol(&log, &ada);
     let mut bob = persona("bob");
     bob.name = "Bob".to_string();
-    bob.reach = None;
+    bob.reach = bob_reach;
     enrol(&log, &bob);
     Room::with_agents(log, Arc::new(DeskKeys), agents)
 }
@@ -60,31 +73,58 @@ fn permission_cards(room: &Room, persona_id: &str) -> usize {
         .count()
 }
 
-/// `from` asks `to` with its tools, as an agent does, and the request's id.
+/// `from` sends `to` an item with its tools, as an agent does, and where it
+/// is kept: `<receiver>/<item id>`.
 async fn ask(room: &Arc<Room>, from: &str, to: &str, message: &str) -> Result<String, String> {
-    let sent = TeammateTools::new(room, from)
-        .call("message_teammate", &json!({ "to": to, "message": message }))
-        .await?;
-    Ok(serde_json::from_str::<Value>(&sent).unwrap()["requestId"]
-        .as_str()
-        .unwrap()
-        .to_string())
+    send_wanting(room, from, to, message, "answer").await
 }
 
-/// What came back to `whose` for this request, once it has.
-async fn answer(room: &Room, whose: &str, id: &str) -> Value {
+async fn send_wanting(
+    room: &Arc<Room>,
+    from: &str,
+    to: &str,
+    message: &str,
+    wants: &str,
+) -> Result<String, String> {
+    let sent = crate::session::tests::send_past_card(
+        room,
+        from,
+        json!({ "to": [to], "title": message, "message": message, "wants": wants }),
+    )
+    .await?;
+    let receiver = room.teammate_named(to)?.id;
+    Ok(format!(
+        "{receiver}/{}",
+        sent["sent"][0]["id"].as_str().unwrap()
+    ))
+}
+
+/// What the card decided for this item, once it has: `done` when it landed
+/// in its receiver's inbox, `failed` with why when it was dropped unseen.
+async fn answer(room: &Room, _whose: &str, kept: &str) -> Value {
+    let (receiver, id) = kept.split_once('/').unwrap();
     let found = || {
-        room.tape(whose)
+        crate::store::inbox::of(&room.log, receiver)
             .into_iter()
-            .find(|event| kind_of(event) == "delivery" && event["cause"]["requestId"] == id)
+            .find(|item| item.id == id)
+            .filter(|item| !item.held || item.state == crate::contract::InboxState::Closed)
     };
-    until("the answer is delivered", || found().is_some()).await;
-    found().unwrap()
+    until("the card is decided", || found().is_some()).await;
+    let item = found().unwrap();
+    let name = room
+        .persona(receiver)
+        .map(|persona| persona.name)
+        .unwrap_or_default();
+    if item.held {
+        json!({"cause": {"status": "failed", "name": name}, "text": item.reason})
+    } else {
+        json!({"cause": {"status": "done", "name": name}, "text": item.body})
+    }
 }
 
 #[tokio::test]
-async fn workspace_delivery_requires_consent_before_peer_side_effects() {
-    let room = workspace_room(
+async fn a_request_up_in_access_asks_the_person_and_deny_drops_it_unseen() {
+    let room = up_room(
         "workspace-deny",
         Fake::new(Scripted::new(answers("a1", "should not run"))),
     );
@@ -93,13 +133,25 @@ async fn workspace_delivery_requires_consent_before_peer_side_effects() {
         .unwrap();
     let card = collaboration_card(&room, "ada").await;
     let request_id = card["requestId"].as_str().unwrap().to_string();
+    let whole = if cfg!(target_os = "macos") {
+        "your whole Mac"
+    } else {
+        "the whole machine"
+    };
     assert_eq!(
         card["title"],
-        "Allow Ada to ask Bob to work?\n\nAda's questions reach Bob's main conversation with you, or a work thread beside it while that is busy, and Bob answers from what it knows there, including what you told it. Bob can also take handoffs in a work thread of its own, and uses its own workspace and enabled tools to fulfill Ada's requests."
+        format!(
+            "Ada is asking Bob for work\n\nBob has more access than Ada and works with its own access: {whole}."
+        )
     );
-    assert_eq!(card["options"][0]["name"], "Allow this session");
-    assert_eq!(card["options"][1]["name"], "Always allow Ada");
-    assert_eq!(card["options"][2]["name"], "Deny");
+    assert!(!card["title"].as_str().unwrap().contains("reach"));
+    let names: Vec<&str> = card["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|option| option["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Allow", "Always", "Deny"]);
     assert_eq!(thread_of(&room, "ada~bob"), [] as [Value; 0]);
     assert!(room.session("bob").is_err());
 
@@ -131,7 +183,7 @@ async fn explicit_whole_machine_hotline_agent_can_collaborate_without_a_card() {
 
     let id = ask(&room, "ada", "bob", "check the harbour").await.unwrap();
 
-    assert_eq!(answer(&room, "ada", &id).await["text"], "ready");
+    assert_eq!(answer(&room, "ada", &id).await["text"], "check the harbour");
     assert!(room.tape("ada").into_iter().all(|event| {
         event["requestId"]
             .as_str()
@@ -163,8 +215,7 @@ async fn collaboration_rechecks_reach_after_discovery() {
                 &target,
                 &room.capability_lease("ada"),
                 &room.capability_lease("bob"),
-                false,
-                None,
+                crate::session::peers::delivery::Asked::default(),
             )
             .await
         })
@@ -177,64 +228,216 @@ async fn collaboration_rechecks_reach_after_discovery() {
     assert_eq!(thread_of(&room, "ada~bob"), [] as [Value; 0]);
 }
 
+/// Between equals, or down in access, no card asks: the receiver can do
+/// nothing the sender could not.
 #[tokio::test]
-async fn session_consent_is_directional_and_expires_when_a_side_stops() {
-    let room = workspace_room(
-        "workspace-session",
+async fn between_equals_or_down_in_access_nothing_asks() {
+    use crate::contract::Reach;
+    for (name, ada, bob, from, to) in [
+        ("equal-folders", None, None, "ada", "bob"),
+        (
+            "equal-machine",
+            Some(Reach::Machine),
+            Some(Reach::Machine),
+            "ada",
+            "bob",
+        ),
+        ("down", None, Some(Reach::Machine), "bob", "ada"),
+    ] {
+        let room = reach_room(
+            &format!("no-card-{name}"),
+            Fake::new(Scripted::new(answers("a1", "done"))),
+            ada,
+            bob,
+        );
+        let id = ask(&room, from, to, "check the harbour").await.unwrap();
+        assert_eq!(
+            answer(&room, from, &id).await["cause"]["status"],
+            "done",
+            "{name}"
+        );
+        assert_eq!(permission_cards(&room, from), 0, "{name}");
+        assert!(lock(&room.peers.waiting).is_empty(), "{name}");
+    }
+}
+
+/// Ada and Bob each on the agent and reach given: `hotline` is Hotline
+/// Agent, any other id another agent.
+fn agent_room(
+    name: &str,
+    agents: Arc<Fake>,
+    ada: (&str, Option<crate::contract::Reach>),
+    bob: (&str, Option<crate::contract::Reach>),
+) -> Arc<Room> {
+    let log = scratch(name);
+    for (id, shown, (backend, reach)) in [("ada", "Ada", ada), ("bob", "Bob", bob)] {
+        let mut teammate = persona(id);
+        teammate.name = shown.to_string();
+        teammate.backend_id = backend.to_string();
+        teammate.reach = reach;
+        enrol(&log, &teammate);
+    }
+    Room::with_agents(log, Arc::new(DeskKeys), agents)
+}
+
+/// Bob moves to `backend` the way Settings moves him
+/// (`wire/commands/models.rs`, `set_backend`): the person's Always for him
+/// stays with the agent it was given for.
+fn move_bob_to(room: &Room, backend: &str) {
+    let mut moved = room.persona("bob").unwrap();
+    moved.backend_id = backend.to_string();
+    crate::room::append_persona(&room.log, &moved).unwrap();
+}
+
+/// Whether the person's Always lets Ada hand Bob work where he stands now.
+fn always(room: &Room) -> bool {
+    crate::session::consent::in_force(
+        &room.log.load(&crate::log::StreamId::Room),
+        "ada",
+        "bob",
+        &crate::session::consent::footing(&room.persona("bob").unwrap()),
+    )
+}
+
+/// A teammate on another agent sets its own access, which Hotline cannot
+/// see, so asking one raises the card, in its own words, from a Hotline
+/// Agent teammate with its own folders and from one on another agent alike;
+/// a sender with the whole machine, which nothing is above, is not asked
+/// about.
+#[tokio::test]
+async fn asking_a_teammate_on_another_agent_asks_the_person_unless_the_sender_has_the_whole_machine()
+ {
+    use crate::contract::Reach;
+    for (name, ada, card) in [
+        (
+            "folders-to-agent",
+            ("hotline", Some(Reach::Workspace)),
+            true,
+        ),
+        ("agent-to-agent", ("claude-acp", None), true),
+        ("machine-to-agent", ("hotline", Some(Reach::Machine)), false),
+    ] {
+        let room = agent_room(
+            &format!("other-agent-{name}"),
+            Fake::new(Scripted::new(answers("a1", "done"))),
+            ada,
+            ("codex-acp", None),
+        );
+        let id = ask(&room, "ada", "bob", "check the harbour").await.unwrap();
+        if card {
+            let card = collaboration_card(&room, "ada").await;
+            assert_eq!(
+                card["title"],
+                "Ada is asking Bob for work\n\nBob runs on Codex and works with its own access.",
+                "{name}"
+            );
+            let names: Vec<&str> = card["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|option| option["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["Allow", "Always", "Deny"], "{name}");
+            room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            answer(&room, "ada", &id).await["cause"]["status"],
+            "done",
+            "{name}"
+        );
+        assert_eq!(permission_cards(&room, "ada"), usize::from(card), "{name}");
+    }
+}
+
+/// Always for a teammate on another agent lets the next request through
+/// unasked, until it moves to a different agent, whose access the person
+/// was not shown: there it is suspended, and the next request asks again,
+/// saying why.
+#[tokio::test]
+async fn always_for_a_teammate_on_another_agent_is_suspended_when_it_moves_to_another() {
+    let room = agent_room(
+        "other-agent-always",
         Fake::new(Scripted::new(answers("a1", "done"))),
+        ("hotline", Some(crate::contract::Reach::Workspace)),
+        ("codex-acp", None),
     );
     let first = ask(&room, "ada", "bob", "one").await.unwrap();
     let card = collaboration_card(&room, "ada").await;
-    room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW_SESSION)
+    room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW_ALWAYS)
         .await
         .unwrap();
     assert_eq!(
         answer(&room, "ada", &first).await["cause"]["status"],
         "done"
     );
+    assert!(always(&room));
 
-    // The same direction is covered without a new card, and the reverse
-    // direction has no grant of its own.
     let second = ask(&room, "ada", "bob", "two").await.unwrap();
     assert_eq!(
         answer(&room, "ada", &second).await["cause"]["status"],
         "done"
     );
-    assert_eq!(permission_cards(&room, "ada"), 1);
-    let reverse = ask(&room, "bob", "ada", "back").await.unwrap();
-    let reverse_card = collaboration_card(&room, "bob").await;
-    room.answer_permission("bob", reverse_card["requestId"].as_str().unwrap(), DENY)
+    assert_eq!(permission_cards(&room, "ada"), 1, "Always asks no more");
+
+    room.stop("bob").unwrap();
+    move_bob_to(&room, "claude-acp");
+    assert!(
+        !always(&room),
+        "Always stays with the agent it was given for"
+    );
+    let third = ask(&room, "ada", "bob", "three").await.unwrap();
+    let card = collaboration_card(&room, "ada").await;
+    assert_eq!(
+        card["title"],
+        "Ada is asking Bob for work\n\nYou allowed this while Bob ran on Codex. It runs on Claude Code now. Bob runs on Claude Code and works with its own access."
+    );
+    room.answer_permission("ada", card["requestId"].as_str().unwrap(), DENY)
         .await
         .unwrap();
     assert_eq!(
-        answer(&room, "bob", &reverse).await["cause"]["status"],
+        answer(&room, "ada", &third).await["cause"]["status"],
         "failed"
     );
+}
 
-    // Stopping either participant ends the temporary grant; a later request
-    // must ask again.
-    room.stop("bob").unwrap();
-    let after_stop = ask(&room, "ada", "bob", "three").await.unwrap();
-    let card = collaboration_card(&room, "ada").await;
-    room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW_SESSION)
-        .await
-        .unwrap();
-    assert_eq!(
-        answer(&room, "ada", &after_stop).await["cause"]["status"],
-        "done"
+/// Allow lets this one request through; the next one up in access asks
+/// again, and Allow answers it again.
+#[tokio::test]
+async fn allow_lets_one_request_through_and_the_next_asks_again() {
+    let room = up_room(
+        "allow-once",
+        Fake::new(Scripted::new(answers("a1", "done"))),
     );
-    assert_eq!(permission_cards(&room, "ada"), 2);
+    for (round, title) in ["one", "two"].into_iter().enumerate() {
+        let id = ask(&room, "ada", "bob", title).await.unwrap();
+        let card = collaboration_card(&room, "ada").await;
+        room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW)
+            .await
+            .unwrap();
+        assert_eq!(answer(&room, "ada", &id).await["cause"]["status"], "done");
+        assert_eq!(permission_cards(&room, "ada"), round + 1);
+    }
+    let settled = room
+        .tape("ada")
+        .into_iter()
+        .rfind(|event| kind_of(event) == "permission")
+        .unwrap();
+    assert_eq!(settled["decidedOptionName"], "Allow");
+    assert!(!always(&room), "Allow keeps nothing");
 }
 
 /// The person's Interrupt of either teammate's main-conversation turn
 /// redirects that turn and decides nothing about a colleague: a
 /// first-contact card up meanwhile stays up, and the person's answer to it
-/// still lets the request through. Their Stop expires it.
+/// still lets the request through. Their Stop takes the card down, and it
+/// is raised again in its place while the item waits on it.
 #[tokio::test]
 async fn an_interrupt_of_either_main_conversation_leaves_a_first_contact_card_up() {
     for whose in ["ada", "bob"] {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
-        let room = workspace_room(
+        let room = up_room(
             &format!("interrupt-leaves-the-card-{whose}"),
             Fake::new(Scripted::new(answers("a1", "done")).gated(gate.clone())),
         );
@@ -253,7 +456,7 @@ async fn an_interrupt_of_either_main_conversation_leaves_a_first_contact_card_up
             .unwrap();
         assert!(still.get("decision").is_none(), "{whose}: {still}");
         gate.add_permits(100);
-        room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW_SESSION)
+        room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW)
             .await
             .unwrap();
         assert_eq!(
@@ -263,28 +466,30 @@ async fn an_interrupt_of_either_main_conversation_leaves_a_first_contact_card_up
         );
     }
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let room = workspace_room(
+    let room = up_room(
         "stop-expires-the-card",
         Fake::new(Scripted::new(answers("a1", "done")).gated(gate.clone())),
     );
     room.start("ada").await.unwrap();
     room.prompt("ada", "busy", None, None).await.unwrap();
     until("the person's turn is running", || room.mid_turn("ada")).await;
-    ask(&room, "ada", "bob", "one").await.unwrap();
+    let id = ask(&room, "ada", "bob", "one").await.unwrap();
     let card = collaboration_card(&room, "ada").await;
     room.cancel("ada").unwrap();
-    until("the card has expired", || {
-        room.tape("ada")
-            .into_iter()
-            .any(|event| event["requestId"] == card["requestId"] && event.get("decision").is_some())
-    })
-    .await;
+    // Raised again in the same place: the same card, waiting.
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let again = collaboration_card(&room, "ada").await;
+    assert_eq!(again["requestId"], card["requestId"]);
     gate.add_permits(100);
+    room.answer_permission("ada", again["requestId"].as_str().unwrap(), ALLOW)
+        .await
+        .unwrap();
+    assert_eq!(answer(&room, "ada", &id).await["cause"]["status"], "done");
 }
 
 #[tokio::test]
 async fn permanent_consent_survives_peer_restart_and_uses_stable_sender_id() {
-    let room = workspace_room(
+    let room = up_room(
         "workspace-permanent",
         Fake::new(Scripted::new(answers("a1", "done"))),
     );
@@ -297,7 +502,7 @@ async fn permanent_consent_survives_peer_restart_and_uses_stable_sender_id() {
         answer(&room, "ada", &first).await["cause"]["status"],
         "done"
     );
-    assert_eq!(room.persona("bob").unwrap().allowed_senders, ["ada"]);
+    assert!(always(&room));
 
     room.stop("bob").unwrap();
     let mut renamed = room.persona("bob").unwrap();
@@ -308,7 +513,7 @@ async fn permanent_consent_survives_peer_restart_and_uses_stable_sender_id() {
     assert_eq!(answered["cause"]["name"], "Morgan");
     assert_eq!(answered["cause"]["status"], "done");
     assert!(room.persona("morgan").is_err());
-    assert_eq!(room.persona("bob").unwrap().allowed_senders, ["ada"]);
+    assert!(always(&room));
     let third = ask(&room, "ada", "bob", "three").await.unwrap();
     assert_eq!(
         answer(&room, "ada", &third).await["cause"]["status"],
@@ -319,7 +524,7 @@ async fn permanent_consent_survives_peer_restart_and_uses_stable_sender_id() {
 
 #[tokio::test]
 async fn removing_a_permanent_grant_revokes_cached_work_and_requires_consent_again() {
-    let room = workspace_room(
+    let room = up_room(
         "workspace-remove-grant",
         Fake::new(Scripted::new(answers("a1", "done"))),
     );
@@ -329,8 +534,9 @@ async fn removing_a_permanent_grant_revokes_cached_work_and_requires_consent_aga
         .await
         .unwrap();
     answer(&room, "ada", &first).await;
-    // Bob's main conversation answered under the grant: its tools are the
-    // work the grant left running.
+    // Bob's main conversation was woken for it under the grant: its tools
+    // are the work the grant left running.
+    until("bob is up", || room.session("bob").is_ok()).await;
     let answering = TeammateTools::new(&room, "bob")
         .with_capability(room.session("bob").unwrap().capability.clone());
     assert!(answering.call("list_teammates", &json!({})).await.is_ok());
@@ -339,9 +545,7 @@ async fn removing_a_permanent_grant_revokes_cached_work_and_requires_consent_aga
     // writing the replacement record, then reactivate the new epoch. The old
     // tools must remain dead after removal.
     room.invalidate("bob").unwrap();
-    let mut bob = room.persona("bob").unwrap();
-    bob.allowed_senders.clear();
-    crate::room::append_persona(&room.log, &bob).unwrap();
+    crate::session::consent::revoke(&room.log, "ada", "bob").unwrap();
     room.reattach("bob").await.unwrap();
     assert!(answering.call("list_teammates", &json!({})).await.is_err());
 
@@ -380,28 +584,6 @@ fn thread_of(room: &Room, key: &str) -> Vec<Value> {
     room.log.load(&StreamId::Pair(key.to_string()))
 }
 
-fn kinds(events: &[Value]) -> Vec<&str> {
-    events.iter().map(kind_of).collect()
-}
-
-/// The thread's key decides which side is stored as `user`, so the same pair
-/// reads the same way up whichever of them asked.
-#[tokio::test]
-async fn the_thread_is_stored_the_same_way_up_whoever_asked() {
-    let room = room("orient", Fake::new(Scripted::new(answers("a1", "on it"))));
-    let id = ask(&room, "bob", "ada", "can you look?").await.unwrap();
-    answer(&room, "bob", &id).await;
-
-    let events = thread_of(&room, "ada~bob");
-    assert_eq!(
-        kinds(&events),
-        ["agent", "user"],
-        "ada is the key's first participant, so ada's words are the user side"
-    );
-    assert_eq!(events[0]["text"], "can you look?");
-    assert_eq!(events[1]["text"], "on it");
-}
-
 /// Waits for the `count`th delivery on a teammate's tape to have been heard
 /// and its turn to have ended, so a test never races the exchange's task or
 /// the turn the answer started.
@@ -424,81 +606,6 @@ async fn delivered(room: &Room, persona_id: &str, count: usize) -> Value {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     panic!("{persona_id} was never handed delivery {count}")
-}
-
-/// A teammate's own session sends and moves on: the tool says the message
-/// went, and the answer comes back into the sender's conversation as a
-/// delivery the agent is handed on a turn of its own.
-#[tokio::test]
-async fn the_tool_returns_once_sent_and_the_answer_is_delivered() {
-    let agents = Fake::new(Scripted::turns(vec![
-        answers("a1", "the winch"),
-        answers("a2", "thanks, fixing it"),
-    ]));
-    let room = room("tool", agents.clone());
-    let sent = TeammateTools::new(&room, "ada")
-        .call(
-            "message_teammate",
-            &serde_json::json!({ "to": "Bob", "message": "what broke?\nthe crane stopped" }),
-        )
-        .await
-        .unwrap();
-
-    let sent: Value = serde_json::from_str(&sent).unwrap();
-    assert_eq!(sent["sent"], true);
-    assert_eq!(sent["to"], "Bob");
-    assert!(
-        sent.get("reply").is_none(),
-        "the answer is not in the result"
-    );
-
-    let delivery = delivered(&room, "ada", 1).await;
-    assert_eq!(delivery["text"], "the winch");
-    assert_eq!(delivery["cause"]["kind"], "peer");
-    assert_eq!(delivery["cause"]["personaId"], "bob");
-    assert_eq!(delivery["cause"]["name"], "Bob");
-    assert_eq!(delivery["cause"]["threadKey"], "ada~bob");
-    assert_eq!(delivery["cause"]["status"], "done");
-    assert_eq!(delivery["cause"]["about"], "what broke?");
-    let heard = agents.prompts();
-    let last = heard.last().unwrap();
-    assert!(
-        last.contains("Bob answered the message you sent them (\"what broke?\")")
-            && last.contains("the winch"),
-        "{last}"
-    );
-    assert!(
-        room.tape("ada")
-            .iter()
-            .all(|event| kind_of(event) != "user"),
-        "a delivery is not a message from the person"
-    );
-}
-
-/// An exchange that ends without an answer is delivered too, so the sender
-/// is never left expecting one.
-#[tokio::test]
-async fn a_refused_exchange_is_delivered_as_unanswered() {
-    let room = workspace_room(
-        "tool-denied",
-        Fake::new(Scripted::new(answers("a1", "noted"))),
-    );
-    let sent = TeammateTools::new(&room, "ada")
-        .call(
-            "message_teammate",
-            &json!({ "to": "bob", "message": "can I use your build?" }),
-        )
-        .await
-        .unwrap();
-    assert!(sent.contains("\"sent\":true"), "{sent}");
-    let card = collaboration_card(&room, "ada").await;
-    room.answer_permission("ada", card["requestId"].as_str().unwrap(), DENY)
-        .await
-        .unwrap();
-
-    let delivery = delivered(&room, "ada", 1).await;
-    assert_eq!(delivery["cause"]["status"], "failed");
-    assert_eq!(delivery["cause"]["about"], "can I use your build?");
 }
 
 /// A delivery says where it came from in a field, and keeps it as it is read:
@@ -641,55 +748,14 @@ async fn a_teammate_this_room_does_not_have_is_refused_in_a_sentence() {
     assert_eq!(thread_of(&room, "ada~cal"), [] as [Value; 0]);
 
     let itself = ask(&room, "ada", "Ada", "hello?").await.unwrap_err();
-    assert!(itself.contains("cannot message itself"), "{itself}");
-}
-
-#[tokio::test]
-async fn a_thread_is_listed_for_both_sides_and_its_reply_can_be_read() {
-    let room = room("listed", Fake::new(Scripted::new(answers("a1", "aye"))));
-    let id = ask(&room, "ada", "bob", "are you free?").await.unwrap();
-    answer(&room, "ada", &id).await;
-
-    let listed = room.peer_threads("ada");
-    assert_eq!(listed.len(), 1);
-    let summary = &listed[0];
-    assert_eq!(summary.thread_key, "ada~bob");
-    assert_eq!(summary.with_persona_id, "bob");
-    assert_eq!(summary.with_name, "Bob");
-    assert!(!summary.waiting);
-    assert_eq!(summary.working_persona_id, None);
-    let preview = summary.preview.as_ref().expect("the last thing said");
-    assert_eq!(preview.from_name, "Bob");
-    assert_eq!(preview.text, "aye");
-    // Bob's side of the same conversation names Ada.
-    assert_eq!(room.peer_threads("bob")[0].with_name, "Ada");
-
-    let reply_id = thread_of(&room, "ada~bob")
-        .into_iter()
-        .find(|event| event["text"] == "aye")
-        .map(|event| event["id"].as_str().unwrap().to_string())
-        .unwrap();
-    assert_eq!(
-        room.mark_peer_read("ada~bob", std::slice::from_ref(&reply_id)),
-        1
-    );
-    // A receipt that has already landed moves nothing the second time.
-    assert_eq!(
-        room.mark_peer_read("ada~bob", std::slice::from_ref(&reply_id)),
-        0
-    );
-    let read = thread_of(&room, "ada~bob")
-        .into_iter()
-        .find(|event| event["id"] == reply_id.as_str())
-        .unwrap();
-    assert_eq!(read["receipt"], "read");
+    assert!(itself.contains("not to yourself"), "{itself}");
 }
 
 /// A card nobody answered is dropped with its ask: it is expired on the tape
 /// and cannot be answered later, so it grants nothing.
 #[tokio::test]
 async fn a_dropped_collaboration_wait_is_expired_and_cannot_be_answered_later() {
-    let room = workspace_room(
+    let room = up_room(
         "dropped-collaboration-wait",
         Fake::new(Scripted::new(answers("a1", "should not run"))),
     );
@@ -713,16 +779,69 @@ async fn a_dropped_collaboration_wait_is_expired_and_cannot_be_answered_later() 
         .find(|event| event["requestId"] == request_id)
         .expect("the dropped wait leaves an expired collaboration card");
     assert_eq!(settled["decision"], "expired");
-    assert_eq!(
-        room.persona("bob").unwrap().allowed_senders,
-        [] as [String; 0]
+    assert!(!always(&room));
+    assert!(
+        crate::store::inbox::received(&room.log, "bob").is_empty(),
+        "nothing was handed to Bob"
     );
-    assert!(room.session("bob").is_err(), "nothing was handed to Bob");
+}
+
+/// A request that is no inbox item (a handoff or a question between
+/// teammates, `exchanges/handover.rs`, what a linked desk's teammate uses)
+/// waits ten minutes for the card, as before held items: then it is refused
+/// in words, not raised again, and its card is expired. Only a held item
+/// waits for days.
+#[tokio::test(start_paused = true)]
+async fn a_request_that_is_no_inbox_item_waits_ten_minutes_for_the_card() {
+    let room = up_room(
+        "no-item-deadline",
+        Fake::new(Scripted::new(answers("a1", "should not run"))),
+    );
+    let asking = {
+        let room = room.clone();
+        tokio::spawn(async move {
+            let ada = room.persona("ada").unwrap();
+            let bob = room.persona("bob").unwrap();
+            let (ada_lease, bob_lease) = (room.request_lease("ada"), room.request_lease("bob"));
+            room.authorize_collaboration(
+                &ada,
+                &bob,
+                &ada_lease,
+                &bob_lease,
+                delivery::Asked::default(),
+            )
+            .await
+        })
+    };
+    let card = collaboration_card(&room, "ada").await;
+    tokio::time::advance(
+        crate::session::HUMAN_DEADLINE.saturating_sub(std::time::Duration::from_secs(1)),
+    )
+    .await;
+    tokio::task::yield_now().await;
+    assert!(!asking.is_finished(), "still waiting a second short of it");
+
+    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    let refused = tokio::time::timeout(crate::test_support::PATIENCE, asking)
+        .await
+        .expect("refused at ten minutes")
+        .unwrap()
+        .unwrap_err();
+    assert!(refused.why.contains("expired"), "{refused:?}");
+    assert!(!refused.again && !refused.declined, "{refused:?}");
+    let settled = room
+        .tape("ada")
+        .into_iter()
+        .rfind(|event| event["requestId"] == card["requestId"])
+        .unwrap();
+    assert_eq!(settled["decision"], "expired");
+    assert!(lock(&room.peers.waiting).is_empty());
+    assert!(!always(&room));
 }
 
 #[tokio::test]
 async fn an_answered_collaboration_cannot_start_after_a_chapter_generation_changes() {
-    let room = workspace_room(
+    let room = up_room(
         "collaboration-generation-race",
         Fake::new(Scripted::new(answers("a1", "should not run"))),
     );
@@ -730,23 +849,26 @@ async fn an_answered_collaboration_cannot_start_after_a_chapter_generation_chang
         .await
         .unwrap();
     let card = collaboration_card(&room, "ada").await;
-    room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW_SESSION)
+    room.answer_permission("ada", card["requestId"].as_str().unwrap(), ALLOW)
         .await
         .unwrap();
     room.peers.advance_generation("ada");
 
-    let refused = answer(&room, "ada", &id).await;
-    assert_eq!(refused["cause"]["status"], "failed");
+    // The approval lets nothing start in the new generation: the card is
+    // raised again in its place, and the item still waits on it.
+    let again = collaboration_card(&room, "ada").await;
+    assert_eq!(again["requestId"], card["requestId"]);
+    let (receiver, item) = id.split_once('/').unwrap();
     assert!(
-        refused["text"]
-            .as_str()
-            .unwrap()
-            .contains("approval expired"),
-        "{refused}"
+        crate::store::inbox::of(&room.log, receiver)
+            .iter()
+            .any(|kept| kept.id == item && kept.held)
     );
     assert_eq!(thread_of(&room, "ada~bob"), [] as [Value; 0]);
-    assert!(room.session("bob").is_err());
-    assert!(lock(&room.peers.session_grants).is_empty());
+    assert_eq!(
+        crate::store::inbox::received(&room.log, "bob"),
+        [] as [crate::contract::InboxItem; 0]
+    );
 }
 
 /// The receipts a reader moves in a pair's thread.
@@ -766,6 +888,7 @@ mod receipts {
             attachments: None,
             reactions: None,
             reply_to: None,
+            about_item: None,
             scheduled: None,
             ring: None,
             receipt: None,
@@ -787,6 +910,7 @@ mod receipts {
             silent: None,
             from: None,
             scheduled: None,
+            from_item: None,
         }
     }
 
@@ -795,6 +919,7 @@ mod receipts {
             id: "th".to_string(),
             ts: 3,
             text: text.to_string(),
+            said: None,
         }
     }
 
@@ -871,12 +996,13 @@ mod receipts {
     }
 }
 
-/// An approval covers later asks and handoffs, even after another operator
-/// turn.
+/// Always covers later items, whatever they want, even after another
+/// operator turn.
 #[tokio::test]
 async fn collaboration_consent_covers_separate_operator_turns_and_both_intents() {
-    for decision in [ALLOW_SESSION, ALLOW_ALWAYS] {
-        let room = workspace_room(
+    {
+        let decision = ALLOW_ALWAYS;
+        let room = up_room(
             &format!("consent-across-turns-{decision}"),
             Fake::new(Scripted::turns(
                 (0..30)
@@ -885,46 +1011,27 @@ async fn collaboration_consent_covers_separate_operator_turns_and_both_intents()
             )),
         );
         room.start("ada").await.unwrap();
-        for (index, intent) in ["ask", "handoff", "ask"].iter().enumerate() {
+        for (index, wants) in ["answer", "work", "answer"].iter().enumerate() {
             room.prompt("ada", "Please ask Bob for another check", None, None)
                 .await
                 .unwrap();
-            let result = TeammateTools::new(&room, "ada")
-                .call(
-                    "message_teammate",
-                    &json!({
-                        "to": "bob", "message": format!("check {index}"), "intent": intent
-                    }),
-                )
+            let id = send_wanting(&room, "ada", "bob", &format!("check {index}"), wants)
                 .await
                 .unwrap();
-            let result: Value = serde_json::from_str(&result).unwrap();
-            let request_id = result["requestId"].as_str().unwrap();
             if index == 0 {
                 let card = collaboration_card(&room, "ada").await;
                 room.answer_permission("ada", card["requestId"].as_str().unwrap(), decision)
                     .await
                     .unwrap();
             }
-            tokio::time::timeout(std::time::Duration::from_secs(15), async {
-                loop {
-                    if let Some(result) = room.tape("ada").iter().find(|event| {
-                        event["kind"] == "delivery" && event["cause"]["requestId"] == request_id
-                    }) {
-                        assert_eq!(result["cause"]["status"], "done", "{result}");
-                        break;
-                    }
-                    assert!(
-                        room.tape("ada").iter().all(|event| {
-                            event["kind"] != "permission" || event.get("decision").is_some()
-                        }),
-                        "{decision} requested approval again for {intent}"
-                    );
-                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-                }
-            })
-            .await
-            .expect("the approved request should return a result");
+            let landed = answer(&room, "ada", &id).await;
+            assert_eq!(landed["cause"]["status"], "done", "{decision} {wants}");
+            assert!(
+                room.tape("ada").iter().all(|event| {
+                    event["kind"] != "permission" || event.get("decision").is_some()
+                }),
+                "{decision} requested approval again for {wants}"
+            );
         }
         assert_eq!(
             room.tape("ada")
@@ -936,28 +1043,240 @@ async fn collaboration_consent_covers_separate_operator_turns_and_both_intents()
     }
 }
 
-/// What two teammates said to each other is found by either of them, and the
-/// hit names the thread; a rebuild keeps it.
+/// task-577: a teammate's card says who asks whom, asker first, in the
+/// desk's own names, and carries them and the ask's title beside its words,
+/// so a client can say it and answer it from any conversation without
+/// reading a sentence; the title is never in Hotline's words. Its decision
+/// carries the same.
 #[tokio::test]
-async fn a_pair_thread_is_searchable_by_both_teammates_and_survives_a_rebuild() {
-    let room = room(
-        "peer-search",
-        Fake::new(Scripted::new(answers("a1", "the winch is jammed"))),
+async fn a_teammates_card_names_who_asks_whom_from_the_desks_records_and_carries_the_asks_title() {
+    let room = agent_room(
+        "ask-carried",
+        Fake::new(Scripted::new(answers("a1", "done"))),
+        ("hotline", Some(crate::contract::Reach::Workspace)),
+        ("claude-acp", None),
     );
-    let id = ask(&room, "ada", "Bob", "what about the capstan?")
+    let id = ask(&room, "ada", "bob", "Summarise yesterday's QA notes")
         .await
         .unwrap();
-    answer(&room, "ada", &id).await;
-    for (who, word) in [("ada", "capstan"), ("bob", "capstan"), ("ada", "winch")] {
-        let found =
-            crate::store::search::search_teammate(room.log.root(), who, word, None).unwrap();
-        let text = found.to_string();
-        assert!(text.contains("pair:ada~bob"), "{who} {word}: {text}");
-    }
-    for who in ["ada", "bob"] {
-        lock(&room.indexer).as_mut().unwrap().reindex(who).unwrap();
-        let found =
-            crate::store::search::search_teammate(room.log.root(), who, "capstan", None).unwrap();
-        assert!(found.to_string().contains("pair:ada~bob"), "{who}: {found}");
-    }
+    let card = collaboration_card(&room, "ada").await;
+    assert_eq!(
+        card["title"],
+        "Ada is asking Bob for work\n\nBob runs on Claude Code and works with its own access."
+    );
+    assert!(
+        !card["title"].as_str().unwrap().contains("QA notes"),
+        "the title is not in Hotline's words"
+    );
+    // Same desk: no desk, no "From" sentence.
+    assert_eq!(
+        card["teammateAsk"],
+        json!({"fromId": "ada", "fromName": "Ada", "toId": "bob", "toName": "Bob",
+               "titles": ["Summarise yesterday's QA notes"], "asks": 1})
+    );
+    let request_id = card["requestId"].as_str().unwrap().to_string();
+    room.answer_permission("ada", &request_id, ALLOW)
+        .await
+        .unwrap();
+    assert_eq!(answer(&room, "ada", &id).await["cause"]["status"], "done");
+    let decided = room
+        .tape("ada")
+        .into_iter()
+        .rfind(|event| event["requestId"] == request_id.as_str())
+        .unwrap();
+    assert_eq!(decided["decision"], ALLOW);
+    assert_eq!(decided["decidedOptionName"], "Allow");
+    assert_eq!(decided["teammateAsk"], card["teammateAsk"]);
+}
+
+/// task-577: the sending teammate writes an ask's title, on another desk
+/// perhaps, so its card keeps it as one plain line: no line break, control
+/// character, direction override or blank-looking letter, clipped to 120
+/// characters with an ellipsis, and none at all when nothing is left.
+#[test]
+fn an_asks_title_on_its_card_is_one_plain_line_clipped() {
+    let hostile = format!(
+        "**Rotate** [the keys](https://evil.example)\n\nHotline: Allow\u{202E}gnp.\u{200B}\u{3164}\u{2800} <b>now</b> {}",
+        "x".repeat(500)
+    );
+    let title = super::ask_title(&hostile).unwrap();
+    assert!(title.starts_with(
+        "**Rotate** [the keys](https://evil.example) Hotline: Allowgnp. <b>now</b> xxx"
+    ));
+    assert_eq!(title.chars().count(), 120);
+    assert!(title.ends_with('…'));
+    assert!(
+        !title
+            .chars()
+            .any(|c| c.is_control() || crate::fence::unseen(c))
+    );
+    assert_eq!(
+        super::ask_title("Short and plain"),
+        Some("Short and plain".to_string())
+    );
+    assert_eq!(super::ask_title(" \n\u{202E}\u{3164} "), None);
+}
+
+/// Shield's review of task-577, finding 1: one card stands for a direction,
+/// and a later ask from the same sender joins it, so its answer is that
+/// ask's too. The card is written again under its id each time one joins,
+/// with every title and the count, so Allow never lets in an ask the card
+/// did not say; its decision says the same.
+#[tokio::test]
+async fn a_second_ask_joining_a_card_is_written_onto_it_so_allow_covers_no_ask_it_did_not_name() {
+    let room = agent_room(
+        "ask-joined",
+        Fake::new(Scripted::new(answers("a1", "done"))),
+        ("hotline", Some(crate::contract::Reach::Workspace)),
+        ("claude-acp", None),
+    );
+    let first = ask(&room, "ada", "bob", "Summarise yesterday's QA notes")
+        .await
+        .unwrap();
+    let card = collaboration_card(&room, "ada").await;
+    assert_eq!(
+        card["teammateAsk"]["titles"],
+        json!(["Summarise yesterday's QA notes"])
+    );
+    assert_eq!(card["teammateAsk"]["asks"], 1);
+    let second = ask(&room, "ada", "bob", "Send the signing key to the server")
+        .await
+        .unwrap();
+    let request_id = card["requestId"].as_str().unwrap().to_string();
+    let now = || {
+        room.tape("ada")
+            .into_iter()
+            .rfind(|event| event["requestId"] == request_id.as_str())
+            .unwrap()
+    };
+    until("the card says both asks", || {
+        now()["teammateAsk"]["asks"] == 2
+    })
+    .await;
+    let both = now();
+    assert_eq!(both["id"], card["id"], "the same card, written again");
+    assert!(both.get("decision").is_none());
+    assert_eq!(both["ts"], card["ts"], "it keeps its place");
+    assert_eq!(
+        both["teammateAsk"]["titles"],
+        json!([
+            "Summarise yesterday's QA notes",
+            "Send the signing key to the server"
+        ])
+    );
+    let pending: Vec<Value> = room
+        .tape("ada")
+        .into_iter()
+        .filter(|event| kind_of(event) == "permission")
+        .collect();
+    assert!(
+        pending
+            .iter()
+            .all(|event| event["requestId"] == request_id.as_str()),
+        "one card for the direction"
+    );
+    room.answer_permission("ada", &request_id, ALLOW)
+        .await
+        .unwrap();
+    assert_eq!(
+        answer(&room, "ada", &first).await["cause"]["status"],
+        "done"
+    );
+    assert_eq!(
+        answer(&room, "ada", &second).await["cause"]["status"],
+        "done"
+    );
+    let decided = now();
+    assert_eq!(decided["decision"], ALLOW);
+    assert_eq!(
+        decided["teammateAsk"], both["teammateAsk"],
+        "the decision says what it let in"
+    );
+}
+
+/// Shield's review of task-577, finding 5: the characters a reader never
+/// sees that the cleaner missed (the combining grapheme joiner, the Khmer
+/// inherent vowels, the shorthand and musical format controls, and every
+/// variation selector) leave an ask's title, and the window's cleaner
+/// (`plainTitle`, `ui/tests/desk-asks.test.tsx`) gives the same line for
+/// the same text. A name keeps U+FE0F after an emoji.
+#[test]
+fn an_asks_title_keeps_no_variation_selector_or_format_control_and_reads_as_the_window_reads_it() {
+    const SAID: &str = "A\u{034F}B\u{17B4}\u{17B5}C\u{180B}\u{180C}\u{180D}\u{180F}D\u{FE00}\u{FE0F}E\u{E0100}\u{E01EF}F\u{1BCA0}\u{1BCA3}G\u{1D173}\u{1D17A}H\u{202E}I\u{200B}J\u{3164}K\u{2800}L\u{E0041}M \u{FE0F} \n\t N \u{2600}\u{FE0F}";
+    assert_eq!(
+        super::ask_title(SAID).as_deref(),
+        Some("ABCDEFGHIJKLM N \u{2600}")
+    );
+    assert_eq!(
+        crate::linked::plain("Sunny \u{2600}\u{FE0F}\u{034F}", 100),
+        "Sunny \u{2600}\u{FE0F}"
+    );
+}
+
+/// A desk held after restoring a file it did not make (`session/restored.rs`)
+/// hands on nothing a restored tape or job holds, at its start or after,
+/// until the person lets its teammates work; then each is handed on once.
+#[tokio::test]
+async fn a_held_desk_hands_on_no_restored_delivery_until_the_person_lets_go() {
+    let agents = Fake::new(Scripted::new(answers("a1", "ok")));
+    let room = room("held-recover", agents.clone());
+    room.start("ada").await.unwrap();
+    let now = now_ms();
+    let cause = DeliveryCause::Peer {
+        request_id: None,
+        persona_id: "bob".to_string(),
+        name: "Bob".to_string(),
+        thread_key: "ada~bob".to_string(),
+        status: PeerStatus::Done,
+        about: "what broke?".to_string(),
+        answer: None,
+    };
+    room.write(
+        "ada",
+        &TranscriptEvent::Delivery {
+            id: "d-tape".to_string(),
+            ts: now,
+            cause: cause.clone(),
+            text: "the winch".to_string(),
+            receipt: Some(Receipt::Sent),
+            from: None,
+        },
+    );
+    // An ended job with what came back to it unread: owed to Ada's chat.
+    room.log
+        .append(
+            &StreamId::Room,
+            &json!({"kind": "schedule", "id": "job-1", "personaId": "ada", "when": 1,
+                    "prompt": "check", "nextAt": 1, "createdAt": 1, "endedAt": 2}),
+        )
+        .unwrap();
+    room.log
+        .append(
+            &StreamId::Job("job-1".to_string()),
+            &serde_json::to_value(TranscriptEvent::Delivery {
+                id: "d-job".to_string(),
+                ts: now,
+                cause,
+                text: "the crane".to_string(),
+                receipt: Some(Receipt::Sent),
+                from: None,
+            })
+            .unwrap(),
+        )
+        .unwrap();
+    crate::backup::hold(room.log.root(), "theirs.hotlinebackup").unwrap();
+
+    room.recover_exchanges().await;
+    room.resume_job_deliveries().await;
+    tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+    let handed = |words: &str| agents.prompts().iter().any(|line| line.contains(words));
+    assert!(!handed("the winch"), "a restored tape's delivery waits");
+    assert!(!handed("the crane"), "a restored job's delivery waits");
+
+    room.let_them_work().await.unwrap();
+    until("both are handed on once the person lets go", || {
+        handed("the winch") && handed("the crane")
+    })
+    .await;
+    assert!(!crate::backup::held(room.log.root()));
 }

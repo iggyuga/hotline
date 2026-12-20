@@ -7,22 +7,44 @@
 //! downward on the contract, support, store, room, tools and MCP client;
 //! it must never depend on `hotline-core` or Tauri.
 
+// Tests start processes freely: the console-window rule (clippy.toml) is for
+// what the app starts, and a test never runs in it.
+#![cfg_attr(
+    test,
+    allow(clippy::disallowed_methods, reason = "tests start processes freely")
+)]
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the local front will use the bank when wired")
+)]
+pub(crate) mod ack_bank;
+pub use ack_bank::prepare_ack_bank;
+mod acknowledgement;
 mod call;
 pub mod call_room;
 pub mod cards;
 pub mod dispatcher;
 mod duplex;
+pub mod endpoint;
 mod front;
 mod front_context;
 mod front_prompt;
 pub mod front_tools;
+mod heard;
 mod input;
+mod listen;
+mod local_front;
+mod marks;
+mod progress;
 pub mod realtime;
 mod record;
 mod replies;
+mod routing;
 pub mod speech;
 mod synthesis;
 mod turn;
+mod vad;
 mod waiting_sound;
 
 pub use hotline_room::voice::{ledger, metering, settings, spoken};
@@ -33,27 +55,36 @@ pub use call::CallRequest;
 use call_room::CallRoom;
 use dispatcher::{Dispatcher, ProviderDispatcher};
 use duplex::Front;
+pub use front::{BRIEF_RULE, briefed};
 use hotline_contract::{
     BudgetKind, SpeechModel, VoiceBudget, VoiceEndReason, VoiceEvent, VoiceFront, VoiceInputMode,
     VoiceModel, VoiceState, VoiceStatus,
 };
 use hotline_store::log::Log;
 use ledger::Kind;
+pub use listen::{ClientMeter, Endpointed};
 use metering::{BUDGET_ERROR, Budget};
 use record::Record;
 use settings::VoiceSettings;
 use speech::local::{self, Installs};
 use speech::{Clip, Speech, SpeechId, SpeechOutput, SpeechSet};
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::AtomicU32;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
-use synthesis::{begin_answer, calling};
+use synthesis::{begin_answer, begin_posted, calling};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const RETRY_LINE: &str = "Sorry, say that again.";
+/// Said on a Turn by turn call when the teammate's turn for the person's
+/// latest words ends having said nothing aloud, as a failed or silent turn
+/// does: the call never just goes back to listening.
+pub const NOTHING_SAID: &str = "No answer came back. Check the chat.";
+/// Said for a teammate's reply on a call when all of it was left out as
+/// not speech (code, a table, key and value lines, markup, a link alone).
+const IN_THE_CHAT: &str = "The result is in the chat.";
 const ERROR_LINE: &str = "Voice keeps failing. Please continue by text.";
 const MAX_FAILURES: u8 = 3;
 const MAX_AUDIO: usize = 2 * 1024 * 1024;
@@ -142,7 +173,9 @@ pub const CALLS_OFF: &str = "Calls are off in Settings";
  * a teammate names no call assistant: its turns are the teammate's own, which
  * its session meters as any other, and the call assistant's rewrite of a
  * reply written only to be read is asked of the Chat budget when it is
- * wanted, and falls back to the reply's opening if refused.
+ * wanted, and falls back to the reply's opening if refused. So is its
+ * acknowledgement, with its speech asked of Voice, and either refusal only
+ * means nothing is said for it ([`acknowledgement`]).
  */
 fn paid_kinds(speech: Option<&CallSpeech>, assistant: Option<&dyn Dispatcher>) -> Vec<Kind> {
     let mut kinds = Vec::new();
@@ -301,6 +334,181 @@ enum Hold {
     },
 }
 
+/// Per-turn latency milestones on a Turn-by-turn call, anchored to when the
+/// desk accepted the utterance (or finalized live PCM). The person's own wait
+/// began earlier, when they stopped speaking: `silence` is the pause the
+/// client waited for before it called the turn over, as the client reports
+/// it (an older client reports none).
+#[derive(Clone, Debug)]
+pub(crate) struct TurnTiming {
+    started: Instant,
+    silence: Option<u32>,
+    stt_done: Option<Instant>,
+    dispatched: Option<Instant>,
+    llm_think: Option<Instant>,
+    llm_spoken: Option<Instant>,
+    first_unit: Option<Instant>,
+    ack: Option<Instant>,
+    progress: Option<Instant>,
+    tts_started: Option<Instant>,
+    /// On the call's first timed turn only: how long after the call was
+    /// placed its thread's agent was up, when the call started one.
+    session_ready: Option<Option<Duration>>,
+    /// The marks timed from the person's last voiced frame ([`marks`]).
+    pub(crate) marks: marks::Marks,
+}
+
+impl TurnTiming {
+    pub(crate) fn start(started: Instant, silence: Option<u32>) -> Self {
+        Self {
+            started,
+            silence,
+            stt_done: None,
+            dispatched: None,
+            llm_think: None,
+            llm_spoken: None,
+            first_unit: None,
+            ack: None,
+            progress: None,
+            tts_started: None,
+            session_ready: None,
+            marks: marks::Marks::reported(started, silence),
+        }
+    }
+
+    /// Turn `seq`'s timing on `call`, from `started`: the endpointer's marks
+    /// when the desk ended the turn, else those the client's `silence` gives.
+    pub(crate) fn begin(call: &mut Call, seq: u32, started: Instant, silence: Option<u32>) -> Self {
+        let mut timing = Self::start(started, silence);
+        if let Some((_, marks)) = call.endpoint_marks.take_if(|(turn, _)| *turn == seq) {
+            timing.marks = marks;
+        }
+        call.endpoint_marks = None;
+        timing
+    }
+
+    /// Makes this the call's first timed turn, whose line says how long the
+    /// call took to have its thread's agent up (`-` when it started none).
+    pub(crate) fn first_of_call(&mut self, session_ready: Option<Duration>) {
+        self.session_ready = Some(session_ready);
+    }
+
+    pub(crate) fn mark_stt(&mut self) {
+        self.stt_done.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn mark_dispatch(&mut self) {
+        self.dispatched.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn mark_llm_think(&mut self) {
+        self.llm_think.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn mark_llm_spoken(&mut self) {
+        self.llm_spoken.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn mark_first_unit(&mut self) {
+        self.first_unit.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn mark_ack(&mut self) {
+        self.ack.get_or_insert_with(Instant::now);
+    }
+
+    pub(crate) fn mark_progress(&mut self) {
+        self.progress.get_or_insert_with(Instant::now);
+    }
+
+    /// How long ago the person stopped speaking: the pause the client waited
+    /// (none when it did not say) and the desk's time since it took the turn.
+    pub(crate) fn since_speech_end(&self) -> Duration {
+        Duration::from_millis(u64::from(self.silence.unwrap_or(0))) + self.started.elapsed()
+    }
+
+    /// Whether the teammate has its first piece ready to say on this turn.
+    pub(crate) fn first_unit_ready(&self) -> bool {
+        self.first_unit.is_some()
+    }
+
+    pub(crate) fn mark_tts_started(&mut self) {
+        self.tts_started.get_or_insert_with(Instant::now);
+    }
+
+    /// Where the model's clock starts: the hand-off to it, or as near as
+    /// the turn got.
+    fn llm_anchor(&self) -> Instant {
+        self.dispatched.or(self.stt_done).unwrap_or(self.started)
+    }
+
+    /// How long the teammate's model took to write its first words.
+    pub(crate) fn llm_spoken(&self) -> Option<Duration> {
+        self.llm_spoken
+            .map(|t| t.saturating_duration_since(self.llm_anchor()))
+    }
+
+    /// The turn's one log line, as of `now`, the moment its first clip of
+    /// the teammate's own went out. `desk_total` runs from the desk taking
+    /// the utterance to then; `ack` and `progress` run from the end of the
+    /// person's speech (the client's `silence` included when it reported one)
+    /// to the sound of the desk's acknowledgement, or its line on what the
+    /// teammate is doing, being ready and sent.
+    pub(crate) fn format_line(
+        &self,
+        now: Instant,
+        call_id: &str,
+        seq: u32,
+        model: Option<&str>,
+        tts: &SpeechId,
+    ) -> String {
+        let opt = |d: Option<u128>| d.map_or_else(|| "-".to_string(), |ms| format!("{ms}ms"));
+        let stt = self
+            .stt_done
+            .map_or(0, |t| t.saturating_duration_since(self.started).as_millis());
+        let dispatch_anchor = self.stt_done.unwrap_or(self.started);
+        let dispatch = self
+            .dispatched
+            .map(|t| t.saturating_duration_since(dispatch_anchor).as_millis());
+        let llm_anchor = self.llm_anchor();
+        let llm_think = self
+            .llm_think
+            .map(|t| t.saturating_duration_since(llm_anchor).as_millis());
+        let llm_spoken = self.llm_spoken().map(|d| d.as_millis());
+        let first_unit = self
+            .first_unit
+            .map(|t| t.saturating_duration_since(llm_anchor).as_millis());
+        let since_speech_end = |t: Instant| {
+            u128::from(self.silence.unwrap_or(0))
+                + t.saturating_duration_since(self.started).as_millis()
+        };
+        let ack = self.ack.map(since_speech_end);
+        let progress = self.progress.map(since_speech_end);
+        let tts_done = self
+            .tts_started
+            .or(self.first_unit)
+            .map(|t| now.saturating_duration_since(t).as_millis());
+        let desk_total = now.saturating_duration_since(self.started).as_millis();
+        let session_ready = self.session_ready.map_or_else(String::new, |ready| {
+            format!(" session_ready={}", opt(ready.map(|d| d.as_millis())))
+        });
+        format!(
+            "[voice] turn call={call_id} seq={seq} silence={} stt={stt}ms dispatch={} llm_think={} llm_spoken={} first_unit={} ack={} progress={} tts_done={} desk_total={desk_total}ms{session_ready} model={} tts={}/{}",
+            opt(self.silence.map(u128::from)),
+            opt(dispatch),
+            opt(llm_think),
+            opt(llm_spoken),
+            opt(first_unit),
+            opt(ack),
+            opt(progress),
+            opt(tts_done),
+            model.unwrap_or("-"),
+            tts.provider_id,
+            tts.model_id,
+        )
+    }
+}
+
 #[doc(hidden)]
 pub struct Call {
     conversation: spoken::CallContext,
@@ -331,12 +539,22 @@ pub struct Call {
     pub deliveries: CancellationToken,
     pub utterance_pending: bool,
     pub first_clip_started: Option<Instant>,
+    pub(crate) turn_timing: Option<TurnTiming>,
+    /// The marks the desk's endpointer took for turn `seq` at its commit
+    /// ([`listen`]), for that turn's timing once its work is queued.
+    pub(crate) endpoint_marks: Option<(u32, marks::Marks)>,
     waiting_sound: bool,
+    /// When the last non-empty spoken clip played on this turn: the overrun
+    /// note counts its 90 seconds from here.
+    pub last_spoken_at: Option<tokio::time::Instant>,
+    /// Whether this turn has had its one overrun note.
+    pub overrun_nudged: bool,
     /// Last audible clip or queued feedback; independent of first-clip telemetry.
     pub feedback_at: Option<tokio::time::Instant>,
-    /// On a direct call, the latest turn handed to the teammate whose session
-    /// has not finished it: the call thinks until it has, unless the person
-    /// takes the floor.
+    /// On a direct call, the turn handed to the teammate whose session has
+    /// not finished it: on Turn by turn the latest ([`Call::wait_for_turn`]),
+    /// on a live call the one its work steers ([`Call::begin_answer`]). The
+    /// call thinks until it is finished, unless the person takes the floor.
     pub answering: Option<u32>,
     /// On a direct call, the teammate's replies being said as they stream,
     /// by event id, until each is whole.
@@ -347,16 +565,62 @@ pub struct Call {
     /// A direct call's thread, which keeps all of what was said. A desk call
     /// is kept on the desk tape.
     record: Option<Record>,
-    speech_line: record::SpeechLine,
+    speech_line: heard::SpeechLine,
     interrupted_through: Option<u32>,
     /// What the person last said on a direct call, which a rewrite of the
     /// teammate's reply is handed for context.
     pub words: String,
+    /// Whether the turn being handed to the teammate now is to be told the
+    /// desk will acknowledge it, until its prompt takes the news
+    /// ([`Calls::turn_instruction`]).
+    pub acknowledging: bool,
+    /// The line the desk said as this turn's acknowledgement: its clip is
+    /// not the teammate's first, which the turn's timing waits for.
+    pub(crate) ack_line: Option<String>,
+    /// The turn's one line on what the teammate is doing while it works in
+    /// silence, with acknowledging on ([`progress`]).
+    pub(crate) progress: progress::Progress,
+    /// How long the teammate's model took to write its first words on the
+    /// last turn the call timed: a quick one needs no acknowledgement.
+    pub last_llm_spoken: Option<Duration>,
+    /// Until the call's first turn is timed: how long after the call was
+    /// placed its thread's agent was up, once it is, for that turn's line.
+    pub(crate) session_ready: Option<Option<Duration>>,
     /// On a front call, its sound; gone once the front is.
     front: Option<Front>,
+    /// On a Turn by turn call to a teammate, the local model that answers
+    /// first ([`local_front`]), when the room set one.
+    local: Option<Arc<local_front::LocalFront>>,
     live_error: Option<String>,
     cards: cards::Queue,
     caller_speaking: bool,
+    /// What became of what the turn loop's current step sent the voice.
+    voiced: Voiced,
+    /// On a Turn by turn call that asked the desk to end its turns, where
+    /// the person's turn stands ([`listen`]).
+    listener: Option<listen::Listener>,
+    /// The line said last on the call, by anyone, as clients know it.
+    last_line: Option<String>,
+    /// The teammate's last reply said on the call, when it ended in a
+    /// question: with [`Call::last_line`], whether the person is answering
+    /// the teammate ([`routing`]).
+    teammate_asked: Option<String>,
+}
+
+/// What became of the sentences one step of a call sent its voice to say,
+/// noted where they are synthesised and read by the turn loop once the step
+/// is over. It tells a voice that refused, after the person was heard and
+/// answered, from a step that failed to hear them.
+#[derive(Default)]
+enum Voiced {
+    /// Nothing was sent to the voice.
+    #[default]
+    Silent,
+    /// The voice spoke.
+    Spoke,
+    /// The voice would not speak, and this sentence for the person says why
+    /// ([`speech::SpeechError::unspoken`]).
+    Refused(String),
 }
 
 impl Call {
@@ -399,10 +663,46 @@ impl Call {
             && self.input.is_none()
     }
 
-    /// The teammate has been handed turn `seq`. A turn still in flight keeps
-    /// its older number, so its own end clears the wait.
+    /// What the desk routes a turn on a call with a local front by
+    /// ([`routing::route`]). Work is running when the call waits on a turn
+    /// of the teammate's ([`Call::answering`], which `tell_teammate` and its
+    /// steering set): what [`Calls::stop_work`] ends. `card` is read by the caller before the
+    /// person's words could settle it.
+    fn route_facts(&self, card: bool) -> routing::Facts {
+        routing::Facts {
+            working: self.answering.is_some(),
+            card,
+            asked: self.teammate_asked.is_some() && self.teammate_asked == self.last_line,
+        }
+    }
+
+    /// A live call's work has been handed turn `seq`. It may steer the turn
+    /// in flight, which then keeps its older number, so its own end clears
+    /// the wait.
     pub fn begin_answer(&mut self, seq: u32) {
         self.answering.get_or_insert(seq);
+    }
+
+    /// A Turn by turn call has handed the teammate turn `seq`. Its words are
+    /// a turn of their own in the session, waiting behind any turn in flight
+    /// and never steered into it (`sides.rs`), so the call waits for that
+    /// turn: the end of an earlier one, which may come later still, does not
+    /// end the wait, and the presence sound, the line on the work and the
+    /// overrun note go on covering it.
+    pub fn wait_for_turn(&mut self, seq: u32) {
+        self.answering = Some(seq);
+    }
+
+    /// Whether this is a live call to `persona` that says a result posted
+    /// now: up, with a front, not held, its transport and its voice
+    /// connected, as a card is carried ([`Calls::carries_cards`]).
+    fn takes_posted(&self, persona: &str) -> bool {
+        self.state != VoiceState::Ended
+            && self.state != VoiceState::Held
+            && self.front.is_some()
+            && !self.reconnecting
+            && !self.dropped()
+            && self.target.as_deref() == Some(persona)
     }
 
     /// Whether the phone's transport is down and the call waits for it.
@@ -469,6 +769,13 @@ impl Call {
         }
         if state == VoiceState::Ended {
             self.keep_front_speech();
+        }
+        if matches!(state, VoiceState::Held | VoiceState::Ended) {
+            self.unspeculate(if state == VoiceState::Held {
+                "held"
+            } else {
+                "ended"
+            });
         }
         self.state = state;
         self.reason = reason;
@@ -542,15 +849,90 @@ enum Work {
         event: String,
         chunks: Mutex<Option<mpsc::UnboundedReceiver<String>>>,
         speech: CancellationToken,
-    },
-    /// Quiet-turn feedback shares the speech queue, so it cannot overlap an answer.
-    Progress {
-        seq: u32,
-        at: tokio::time::Instant,
-        speech: CancellationToken,
+        /// For a result posted to the main chat and queued to be said here
+        /// ([`Calls::say_posted`]): what pushes it if it is dropped unsaid.
+        posted: Option<Posted>,
     },
     /// The teammate's session finished the turn of this utterance.
     TurnOver(u32),
+}
+
+impl Work {
+    /// What the step does, as the log names it when it fails.
+    fn step(&self) -> &'static str {
+        match self {
+            Work::Text { .. } => "typed line",
+            Work::Live { .. } => "live transcription",
+            Work::Utterance { .. } => "transcription",
+            Work::Delivery(..) => "delivery",
+            Work::Notice(..) => "notice",
+            Work::Answer { .. } => "spoken answer",
+            Work::TurnOver(_) => "turn end",
+        }
+    }
+
+    /// Whether the step only speaks, so that its failure is never the ears'.
+    fn speaks(&self) -> bool {
+        matches!(
+            self,
+            Work::Delivery(..) | Work::Notice(..) | Work::Answer { .. } | Work::TurnOver(_)
+        )
+    }
+
+    /// What stops the step's speech when the person speaks over it.
+    fn speech(&self) -> Option<&CancellationToken> {
+        match self {
+            Work::Utterance { speech, .. }
+            | Work::Text { speech, .. }
+            | Work::Live { speech, .. }
+            | Work::Answer { speech, .. }
+            | Work::Delivery(_, speech)
+            | Work::Notice(_, speech) => Some(speech),
+            Work::TurnOver(_) => None,
+        }
+    }
+}
+
+/// A result [`Calls::say_posted`] queued to be said on a call: once it is
+/// said whole it is done; dropped before that, however (the call ended or
+/// was held before its turn, or was cut off mid-way), it is made loud in the
+/// chat and pushed, as a result posted with no call is.
+struct Posted {
+    room: Arc<dyn CallRoom>,
+    persona: String,
+    event: String,
+    said: AtomicBool,
+}
+
+impl Posted {
+    /// The whole result was handed to the call's voice.
+    fn said(&self) {
+        self.said.store(true, Ordering::SeqCst);
+    }
+}
+
+impl Drop for Posted {
+    fn drop(&mut self) {
+        if self.said.load(Ordering::SeqCst) {
+            return;
+        }
+        let Some(room) = self.room.upgrade() else {
+            return;
+        };
+        let (persona, event) = (
+            std::mem::take(&mut self.persona),
+            std::mem::take(&mut self.event),
+        );
+        eprintln!("[voice] result {event} was not said on the call: pushed instead");
+        // Dropped where the calls' lock may be held; the room writes and
+        // pushes off it.
+        match tokio::runtime::Handle::try_current() {
+            Ok(runtime) => {
+                runtime.spawn(async move { room.voice_unsaid(&persona, &event) });
+            }
+            Err(_) => room.voice_unsaid(&persona, &event),
+        }
+    }
 }
 
 pub struct Calls {
@@ -559,6 +941,11 @@ pub struct Calls {
     injected: Option<Services>,
     ledger: Arc<Budget>,
     calls: Mutex<VecDeque<Call>>,
+    /// Held through the whole of a call's start, so starts happen one at a
+    /// time: a start lets go of `calls` while it writes the call's link to
+    /// the room ([`Calls::start_call`]), and no other start can come between.
+    /// Only a start takes it, and always before `calls`.
+    starting: Mutex<()>,
     narration: Arc<tokio::sync::Semaphore>,
     /// The desk's own speech models and their downloads.
     installs: Arc<Installs>,
@@ -604,6 +991,7 @@ impl Calls {
             room,
             injected,
             calls: Mutex::new(VecDeque::new()),
+            starting: Mutex::new(()),
             narration: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -651,7 +1039,7 @@ impl Calls {
             .and_then(|pick| pick.model_id.as_deref());
         let model = local::chosen(self.room.speech_root(), picked)
             .or_else(|| local::chosen(self.room.speech_root(), None))
-            .ok_or("Download a speech model in Settings › Providers for the desk to hear you.")?;
+            .ok_or("Download a speech model in Settings › Voice for the desk to hear you.")?;
         let words = speech::listens_for(&self.room.connected(), &settings);
         local::Local::new(model)
             .listening_for(&words)
@@ -963,6 +1351,20 @@ impl Calls {
         true
     }
 
+    /// Records when the teammate's model began thinking on a direct call turn,
+    /// for per-turn latency diagnostics.
+    pub fn thinking_delta(&self, persona: &str, origin: &Origin) {
+        if !origin.direct {
+            return;
+        }
+        let mut calls = lock(&self.calls);
+        if let Some(call) = calling(&mut calls, persona, origin)
+            && let Some(timing) = &mut call.turn_timing
+        {
+            timing.mark_llm_think();
+        }
+    }
+
     /// Words of a teammate's reply as it streams, on the turn of a call to
     /// it: its spoken version said as it comes, from the reply's first words
     /// ([`spoken::Spoken`]). The reply's whole text follows as
@@ -980,6 +1382,11 @@ impl Calls {
             .is_some_and(|seq| origin.seq <= seq)
         {
             return;
+        }
+        if !chunk.is_empty()
+            && let Some(timing) = &mut call.turn_timing
+        {
+            timing.mark_llm_spoken();
         }
         if let Some(stream) = call.streams.get(event) {
             let _ = stream.send(chunk.into());
@@ -999,10 +1406,11 @@ impl Calls {
         }
     }
 
-    /// The call to `persona` going on now, as the origin of a turn its
-    /// session takes by itself: a reply it makes is said on the call, after
-    /// the last line the person said there. None before the person has said
-    /// anything, when there is nothing for the reply to follow.
+    /// The live call to `persona` going on now, as the origin of a turn its
+    /// main conversation takes by itself: a reply it makes is said on the
+    /// call, after the last line the person handed it there. It holds from
+    /// the start of the call, before any work: a call is a layer on the main
+    /// conversation, and what that conversation says meanwhile is said on it.
     pub fn on_call(&self, persona: &str) -> Option<Origin> {
         let calls = lock(&self.calls);
         let call = calls.iter().rev().find(|call| {
@@ -1012,15 +1420,59 @@ impl Calls {
         })?;
         Some(Origin {
             call_id: call.id.clone(),
-            seq: call.seq?,
+            seq: call.seq.unwrap_or(0),
             direct: true,
             front: call.front.is_some(),
         })
     }
 
-    /// The teammate's session finished a turn said on a call to it, or left
-    /// it open only for its subagents: once what it said is said, the call
-    /// listens.
+    /// Says `text`, a result the teammate's work posts to the main chat as
+    /// `event`, on the live call to `persona`, once. True when the call took
+    /// it: the post is then quiet, as the person hears it here. False with no
+    /// live call or one on hold, and the post wakes the person instead. It is
+    /// not an answer to any line of theirs, so an interruption of the
+    /// conversation's turn does not drop it.
+    ///
+    /// The post is written quiet before this is asked, so a result the call
+    /// takes and then never says (a hang-up or a hold before its turn, a
+    /// transport that went) is made loud and pushed then, once
+    /// ([`CallRoom::voice_unsaid`]): said or pushed, never neither.
+    pub fn say_posted(&self, persona: &str, event: &str, text: &str) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let mut calls = lock(&self.calls);
+        let Some(call) = calls
+            .iter_mut()
+            .rev()
+            .find(|call| call.takes_posted(persona))
+        else {
+            return false;
+        };
+        if call.spoken_events.iter().any(|id| id == event) {
+            return true;
+        }
+        let posted = Posted {
+            room: self.room.clone(),
+            persona: persona.into(),
+            event: event.into(),
+            said: AtomicBool::new(false),
+        };
+        begin_posted(call, event, posted).is_some_and(|said| said.send(text.into()).is_ok())
+    }
+
+    /// Whether a live call to `persona` would say a result posted now
+    /// ([`Self::say_posted`]): one that is up, not held, and whose voice is
+    /// connected. The post is written quiet only then.
+    pub fn takes_posted(&self, persona: &str) -> bool {
+        lock(&self.calls)
+            .iter()
+            .any(|call| call.takes_posted(persona))
+    }
+
+    /// The teammate's session finished a turn said on a call to it, left it
+    /// open only for its subagents, or dropped it unrun: once what it said is
+    /// said, the call listens.
     pub fn turn_ended(&self, persona: &str, origin: &Origin) {
         if !origin.direct {
             return;
@@ -1033,6 +1485,8 @@ impl Calls {
         call.streams.clear();
         if call.answering.is_some_and(|seq| seq <= origin.seq) {
             call.feedback_at = None;
+            call.last_spoken_at = None;
+            call.overrun_nudged = false;
         }
         if call.work.try_send(Work::TurnOver(origin.seq)).is_err()
             && call
@@ -1080,3 +1534,82 @@ impl Calls {
 
 #[cfg(feature = "test-support")]
 pub mod test_support;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tts() -> SpeechId {
+        SpeechId {
+            provider_id: "ollama".into(),
+            model_id: "phonon".into(),
+            voice: None,
+        }
+    }
+
+    /// The line says the client's pause before the desk's clock starts, and
+    /// leaves `desk_total` where it always ran: from the desk taking the
+    /// utterance to the teammate's first clip.
+    #[test]
+    fn the_turn_line_carries_the_pause_and_keeps_desk_total_on_the_desk() {
+        let started = Instant::now();
+        let at = |ms: u64| started + Duration::from_millis(ms);
+        let mut timing = TurnTiming::start(started, Some(1200));
+        timing.stt_done = Some(at(2900));
+        timing.dispatched = Some(at(2950));
+        timing.llm_think = Some(at(3950));
+        timing.llm_spoken = Some(at(13_450));
+        timing.first_unit = Some(at(13_950));
+        timing.tts_started = Some(at(14_000));
+        let line = timing.format_line(at(16_900), "c1", 3, Some("hotline/x/y"), &tts());
+        assert_eq!(
+            line,
+            "[voice] turn call=c1 seq=3 silence=1200ms stt=2900ms dispatch=50ms llm_think=1000ms llm_spoken=10500ms first_unit=11000ms ack=- progress=- tts_done=2900ms desk_total=16900ms model=hotline/x/y tts=ollama/phonon"
+        );
+    }
+
+    /// The desk's acknowledgement and its line on what the teammate is doing
+    /// are each timed from the end of the person's speech, pause included.
+    #[test]
+    fn the_turn_line_times_the_desks_own_lines_from_the_end_of_speech() {
+        let started = Instant::now();
+        let at = |ms: u64| started + Duration::from_millis(ms);
+        let mut timing = TurnTiming::start(started, Some(550));
+        timing.ack = Some(at(1_850));
+        timing.progress = Some(at(8_400));
+        let line = timing.format_line(at(16_000), "c1", 2, None, &tts());
+        assert!(line.contains(" ack=2400ms progress=8950ms "), "{line}");
+    }
+
+    /// An older client says nothing of its pause, and the line says so.
+    #[test]
+    fn a_client_that_reports_no_pause_leaves_silence_unknown() {
+        let started = Instant::now();
+        let timing = TurnTiming::start(started, None);
+        let line = timing.format_line(started + Duration::from_millis(40), "c1", 1, None, &tts());
+        assert!(line.contains(" silence=- stt=0ms "), "{line}");
+        assert!(line.contains(" ack=- progress=- "), "{line}");
+        assert!(line.contains(" desk_total=40ms "), "{line}");
+    }
+
+    /// Only a call's first timed turn says when its thread's agent was up,
+    /// and `-` when the call started none.
+    #[test]
+    fn the_first_turn_line_says_when_the_session_was_ready() {
+        let started = Instant::now();
+        let later = started + Duration::from_millis(40);
+        let mut first = TurnTiming::start(started, None);
+        first.first_of_call(Some(Duration::from_millis(2300)));
+        let line = first.format_line(later, "c1", 1, None, &tts());
+        assert!(
+            line.contains(" desk_total=40ms session_ready=2300ms model="),
+            "{line}"
+        );
+        let mut unprepared = TurnTiming::start(started, None);
+        unprepared.first_of_call(None);
+        let line = unprepared.format_line(later, "c1", 1, None, &tts());
+        assert!(line.contains(" session_ready=- "), "{line}");
+        let line = TurnTiming::start(started, None).format_line(later, "c1", 2, None, &tts());
+        assert!(!line.contains("session_ready"), "{line}");
+    }
+}

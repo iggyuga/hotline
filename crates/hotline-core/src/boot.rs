@@ -1,8 +1,9 @@
 //! The desk's boot, once, for the app and for `hotline serve`.
 //!
-//! The order is what a room needs: the room's lock is already held, so the
-//! store is claimed (a room made with one secret store is refused under the
-//! other rather than opened empty), the desk opens (which starts its
+//! The order is what a room needs: the room's lock is already held, so a
+//! restore the last run staged is finished, the store is claimed (a room
+//! made with one secret store is refused under the other rather than opened
+//! empty), the desk opens (which starts its
 //! scheduler and settles what the last run left), Remote opens and restores
 //! for phones, and the loopback Door binds behind a fresh token and starts
 //! serving. Each step that fails is an error for the shell to report and exit
@@ -44,10 +45,15 @@ pub struct Booted {
 /// background work as it opens.
 pub async fn boot(
     root: &Path,
-    _held: &RoomLock,
+    held: &RoomLock,
     backend: Backend,
     served: Option<Served>,
 ) -> Result<Booted, String> {
+    // A restore the last run staged is finished before anything opens the
+    // room it replaces (`backup::apply`).
+    if let Some(done) = crate::backup::apply(root, held)? {
+        eprintln!("[startup] restored the backup {}", done.file);
+    }
     claim_backend(root, backend).map_err(|error| error.to_string())?;
     let store: Arc<dyn SecretStore> = match backend {
         #[cfg(unix)]
@@ -73,6 +79,9 @@ pub async fn boot(
     // quietly, so the picker never waits on them.
     if let Some(desk) = &desk {
         desk.look_at_agents();
+        // And at the models it knows: models.dev and the providers' own
+        // lists, when the last look is half a day old.
+        desk.refresh_models_in_background();
         // A server reads no browser of the machine it runs on.
         if served.is_some() {
             desk.share_no_cookies();

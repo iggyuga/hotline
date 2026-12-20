@@ -22,7 +22,7 @@
 #
 # Windows ships a per-user NSIS installer. Updater signatures are required;
 # a trusted Authenticode publisher identity is a separate, deferred expense.
-name: desktop-release
+name: Release
 
 concurrency:
   group: desktop-release-${{ github.ref }}
@@ -55,12 +55,6 @@ jobs:
           - runner: macos-26
             target: aarch64-apple-darwin
             suffix: macos_aarch64
-          # Intel Macs are built on Apple silicon: GitHub's Intel runner is its
-          # slowest, and Rust cross-compiles to x86_64 natively.
-          - runner: macos-26
-            target: x86_64-apple-darwin
-            suffix: macos_x86_64
-            cross: true
           - runner: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             suffix: linux_x86_64
@@ -123,18 +117,20 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.2
+          no-cache: true
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
       # A cache saved while building a tag is scoped to that tag, so no later
-      # release could restore it. ci.yml's `release-cache` job builds each
+      # release could restore it. Verify calls Maintenance to build or warm each
       # target on every push to main under this same shared key, so a tag
       # starts from main's last release build instead of from nothing.
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: release-${{ matrix.target }}
+          cache-bin: false
           save-if: false
 
       # The cache keeps the speech engine's build-script output and its
@@ -371,14 +367,6 @@ jobs:
       - name: Fetch the pinned speech engine
         shell: bash
         run: python3 scripts/fetch-speech-engine || python scripts/fetch-speech-engine
-      - uses: Swatinem/rust-cache@v2
-        with:
-          key: server-${{ matrix.suffix }}
-          save-if: ${{ github.ref == 'refs/heads/main' }}
-      # The cache lacks the speech engine's unpacked library; see above.
-      - name: Unpack the speech engine again
-        shell: bash
-        run: rm -rf target/sherpa-onnx-prebuilt target/*/build/sherpa-onnx-sys* target/*/.fingerprint/sherpa-onnx-sys-* target/*/*/build/sherpa-onnx-sys* target/*/*/.fingerprint/sherpa-onnx-sys-*
       # As in the desktop build: the version goes no further than this runner.
       - name: Build as the version a manual run asked for
         if: github.event_name == 'workflow_dispatch' && inputs.version != ''

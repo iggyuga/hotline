@@ -275,10 +275,10 @@ impl Client {
     pub(super) async fn open(
         &self,
         desk: &PairedDesk,
-        screen: Option<(super::bridge::Viewer, &str)>,
+        screen: Option<(super::bridge::Viewer, &str, Option<&str>)>,
     ) -> Result<Connection, OpenError> {
         let (path, payload) = match screen {
-            Some((viewer, id)) => {
+            Some((viewer, id, site)) => {
                 if id.is_empty()
                     || !id
                         .bytes()
@@ -287,10 +287,13 @@ impl Client {
                     return Err("Invalid teammate ID.".into());
                 }
                 let named = viewer.name();
-                (
-                    format!("v2/{named}/{id}/ws"),
-                    json!({"purpose":named,"personaId":id}).to_string(),
-                )
+                // A site rides in the authenticated payload, never the path
+                // a proxy or relay could rewrite.
+                let payload = match site {
+                    Some(site) => json!({"purpose":named,"personaId":id,"site":site}),
+                    None => json!({"purpose":named,"personaId":id}),
+                };
+                (format!("v2/{named}/{id}/ws"), payload.to_string())
             }
             None => ("v2".into(), String::new()),
         };
@@ -759,8 +762,9 @@ pub(super) struct Discovery {
     pub(super) relay: Option<String>,
 }
 
-/// Bounded queues apply backpressure. Only subscriptions survive a reconnect;
-/// commands interrupted by a disconnect get an uncertain-outcome error.
+/// Bounded queues apply backpressure. Only subscriptions survive a reconnect,
+/// and one asked for while the desk is away waits for it; commands interrupted
+/// by a disconnect get an uncertain-outcome error.
 pub struct Session {
     pub outgoing: tokio::sync::mpsc::Sender<String>,
     pub incoming: tokio::sync::mpsc::Receiver<String>,
@@ -778,9 +782,15 @@ impl Drop for Session {
 /// What a reconnected socket is told before the app speaks again: the seat's
 /// `client.hello`, and only once the desk has answered it, the subscriptions.
 /// False when the socket failed or the desk did not answer in time.
+///
+/// `awaited` is a hello the app sent while the desk was away and is still
+/// waiting on: its answer is passed on, as the answer to that question, and
+/// `awaited` is cleared then, so it is never answered twice whatever fails
+/// after it.
 pub(super) async fn replay<S, E>(
     socket: &mut S,
     hello: Option<&(i64, String)>,
+    awaited: &mut bool,
     subscriptions: &std::collections::BTreeMap<i64, String>,
     incoming: &tokio::sync::mpsc::Sender<String>,
 ) -> bool
@@ -792,12 +802,17 @@ where
             return false;
         }
         // The answer is the desk's, to a question the app asked long ago:
-        // it settles the seat's modes and is not passed on.
+        // it settles the seat's modes and is not passed on, unless the app
+        // asked it while the desk was away and waits on it still.
         let answered = tokio::time::timeout(Duration::from_secs(5), async {
             while let Some(Ok(Message::Text(text))) = socket.next().await {
                 if serde_json::from_str::<Value>(&text).is_ok_and(|v| v["id"].as_i64() == Some(*id))
                 {
-                    return true;
+                    if !*awaited {
+                        return true;
+                    }
+                    *awaited = false;
+                    return incoming.send(text.to_string()).await.is_ok();
                 }
                 if incoming.send(text.to_string()).await.is_err() {
                     return false;
@@ -816,6 +831,25 @@ where
         }
     }
     true
+}
+/// What the app is told of the commands it was waiting on when the desk
+/// dropped: each failed, as it may or may not have run, except its hello.
+/// A hello caught by the drop is held, as one sent while the desk was away
+/// is, and answered when the desk returns: failed, the window redialled
+/// from the start of its waits (security review L3). Answers the frames to
+/// send and whether the hello now waits.
+pub(super) fn settle_at_drop(
+    pending: std::collections::BTreeSet<i64>,
+    hello: Option<&(i64, String)>,
+) -> (Vec<String>, bool) {
+    let hello = hello.map(|(id, _)| *id);
+    let waits = hello.is_some_and(|id| pending.contains(&id));
+    let failed = pending
+        .into_iter()
+        .filter(|id| Some(*id) != hello)
+        .map(|id| json!({"id":id,"ok":false,"error":"The desk disconnected. This action may have completed; check before trying again."}).to_string())
+        .collect();
+    (failed, waits)
 }
 impl Client {
     pub fn connect(&self, desk: &PairedDesk) -> Session {
@@ -857,9 +891,24 @@ impl Client {
         // The last `client.hello` the app sent: it decides what shape the desk
         // streams in, so every new socket is told it before anything is replayed.
         let mut hello_frame: Option<(i64, String)> = None;
-        let mut delay = Duration::from_millis(250);
+        // A hello the app sent while the desk was away. It is held, not
+        // refused: a window told "unreachable" took it for a core too old to
+        // talk to, closed the socket and opened another at once, and every
+        // new socket was a new session dialling from the start of its
+        // schedule, a few times a second for as long as the desk was gone.
+        let mut awaited = false;
+        let mut backoff = super::backoff::Backoff::default();
         loop {
-            state.send_replace(State::Connecting);
+            // Connecting is said for the first dial and after the desk
+            // dropped; a desk already unreachable stays so while it is
+            // dialled again, rather than flickering with every try.
+            state.send_if_modified(|now| {
+                let moved = *now != State::Unreachable && *now != State::Connecting;
+                if moved {
+                    *now = State::Connecting;
+                }
+                moved
+            });
             let opened = match self.open(&desk, None).await {
                 Err(OpenError::Revoked) => {
                     state.send_replace(State::Revoked);
@@ -894,13 +943,27 @@ impl Client {
                         }));
                     }
                     state.send_replace(State::Open);
-                    delay = Duration::from_millis(250);
+                    // A link to this desk waiting out its slow redial dials now.
+                    super::backoff::reached(&desk.desk_id);
+                    let stood_from = tokio::time::Instant::now();
                     if incoming.send(text.to_string()).await.is_err() {
                         return;
                     }
-                    let replayed =
-                        replay(&mut socket, hello_frame.as_ref(), &subscriptions, &incoming).await;
+                    let replayed = replay(
+                        &mut socket,
+                        hello_frame.as_ref(),
+                        &mut awaited,
+                        &subscriptions,
+                        &incoming,
+                    )
+                    .await;
                     let mut pending = std::collections::BTreeSet::new();
+                    // The subscriptions the desk has opened on this socket.
+                    // A refusal forgets a subscription only when its id is not
+                    // among them: a second ask under an id the desk has open
+                    // is refused as already open, and the first stays open
+                    // and is asked for again on the next socket (task-581).
+                    let mut opened = std::collections::BTreeSet::new();
                     loop {
                         if !replayed {
                             break;
@@ -914,7 +977,7 @@ impl Client {
                                         if value.get("sub").is_some() { subscriptions.insert(id, frame.clone()); }
                                         if value.get("sub").is_none() { pending.insert(id); }
                                     }
-                                    if let Some(id) = value["unsub"].as_i64() { subscriptions.remove(&id); }
+                                    if let Some(id) = value["unsub"].as_i64() { subscriptions.remove(&id); opened.remove(&id); }
                                 }
                                 if socket.send(Message::text(frame)).await.is_err() { break; }
                             }
@@ -923,19 +986,33 @@ impl Client {
                                 if let Ok(value) = serde_json::from_str::<Value>(&text)
                                     && let Some(id) = value["id"].as_i64() {
                                         pending.remove(&id);
-                                        if value["ok"] == false { subscriptions.remove(&id); }
+                                        if subscriptions.contains_key(&id) {
+                                            if value["ok"] == true { opened.insert(id); }
+                                            else if value["ok"] == false && !opened.contains(&id) { subscriptions.remove(&id); }
+                                        }
                                     }
                                 if incoming.send(text.to_string()).await.is_err() { return; }
                             }
                         }
                     }
-                    for id in pending {
-                        if incoming.send(json!({"id":id,"ok":false,"error":"The desk disconnected. This action may have completed; check before trying again."}).to_string()).await.is_err() { return; }
+                    let (failed, hello_waits) = settle_at_drop(pending, hello_frame.as_ref());
+                    awaited |= hello_waits;
+                    for frame in failed {
+                        if incoming.send(frame).await.is_err() {
+                            return;
+                        }
                     }
+                    // Only a connection that stood a while starts the schedule
+                    // over: one that said hello and dropped keeps its place.
+                    backoff.closed_after(stood_from.elapsed());
                 }
             }
-            state.send_replace(State::Unreachable);
-            let sleep = tokio::time::sleep(delay);
+            state.send_if_modified(|now| {
+                let moved = *now != State::Unreachable;
+                *now = State::Unreachable;
+                moved
+            });
+            let sleep = tokio::time::sleep(backoff.failed());
             tokio::pin!(sleep);
             loop {
                 tokio::select! {
@@ -944,13 +1021,24 @@ impl Client {
                         let Some(frame) = frame else { return; };
                         if let Ok(value) = serde_json::from_str::<Value>(&frame) {
                             if let Some(id) = value["unsub"].as_i64() { subscriptions.remove(&id); }
-                            if let Some(id) = value["id"].as_i64()
-                                && incoming.send(json!({"id":id,"ok":false,"error":"The desk is unreachable. Try again when it reconnects."}).to_string()).await.is_err() { return; }
+                            // A subscription waits for the desk, like those it
+                            // already holds: it is asked for when the desk
+                            // returns, and answered with its snapshot then. Only
+                            // a command is told now that the desk is away.
+                            let watch = value.get("sub").is_some();
+                            if let Some(id) = value["id"].as_i64() {
+                                if watch {
+                                    subscriptions.insert(id, frame);
+                                } else if value["cmd"] == "client.hello" {
+                                    // Answered by the desk when it returns.
+                                    hello_frame = Some((id, frame));
+                                    awaited = true;
+                                } else if incoming.send(json!({"id":id,"ok":false,"error":"The desk is unreachable. Try again when it reconnects."}).to_string()).await.is_err() { return; }
+                            }
                         }
                     }
                 }
             }
-            delay = (delay * 2).min(Duration::from_secs(30));
         }
     }
 }

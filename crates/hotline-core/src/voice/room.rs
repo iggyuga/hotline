@@ -7,7 +7,7 @@ use crate::{
 };
 use async_trait::async_trait;
 use hotline_voice::{
-    call_room::CallRoom,
+    call_room::{CallRoom, Handed, Helper, RunningWork, StopWhat, Told},
     front_tools::{DeskTools, FrontReach},
 };
 use serde_json::{Map, Value};
@@ -83,6 +83,11 @@ impl CallRoom for RoomSide {
             }
         }
     }
+    fn person_heard(&self, persona: &str) {
+        if let Ok(room) = self.room() {
+            room.heard_from_person(persona);
+        }
+    }
     fn call_detached(&self, call: &ThreadId) {
         if let Ok(room) = self.room() {
             room.call_detached(call);
@@ -98,20 +103,45 @@ impl CallRoom for RoomSide {
     fn validate_call_thread(&self, persona: &str, thread: &ThreadId) -> Result<(), String> {
         self.room()?.validate_call_thread(persona, thread)
     }
+    async fn prepare_call(&self, persona: &str, thread: &ThreadId) -> Result<(), String> {
+        self.room()?.prepare_call(persona, thread).await
+    }
     async fn call_prompt(
         &self,
         persona: &str,
         thread: &ThreadId,
         text: &str,
-    ) -> Result<(), String> {
+    ) -> Result<Handed, String> {
         let room = self.room()?;
         room.validate_call_thread(persona, thread)?;
         room.prompt_call_work(persona, thread, text).await
     }
-    fn cancel_work(&self, persona: &str, thread: &ThreadId) -> Result<(), String> {
-        let room = self.room()?;
-        room.validate_call_thread(persona, thread)?;
-        room.cancel_side(&thread.key)
+    async fn tell_teammate(
+        &self,
+        persona: &str,
+        text: &str,
+        origin: &crate::voice::Origin,
+        instruction: &str,
+    ) -> Result<Told, String> {
+        self.room()?
+            .say_from_call(persona, text, origin, instruction)
+            .await
+    }
+    async fn start_helper(&self, persona: &str, title: &str, text: &str) -> Result<Helper, String> {
+        self.room()?.start_helper(persona, title, text).await
+    }
+    async fn stop_work(&self, persona: &str, what: &StopWhat) -> Result<Vec<String>, String> {
+        self.room()?.stop_from_call(persona, what)
+    }
+    fn running_work(&self, persona: &str) -> RunningWork {
+        self.room
+            .upgrade()
+            .map(|room| room.running_work(persona))
+            .unwrap_or_default()
+    }
+    fn nudge_overrun(&self, persona: &str, thread: &ThreadId) -> bool {
+        self.room()
+            .is_ok_and(|room| room.nudge_call_overrun(persona, thread))
     }
     fn info(&self, persona: &str) -> Option<SessionInfo> {
         self.room.upgrade().map(|room| room.info(persona))
@@ -124,6 +154,11 @@ impl CallRoom for RoomSide {
         self.room
             .upgrade()
             .is_some_and(|room| room.voice_spoken(persona, event, spoken))
+    }
+    fn voice_unsaid(&self, persona: &str, event: &str) {
+        if let Ok(room) = self.room() {
+            room.posted_unsaid(persona, event);
+        }
     }
     fn voice_push(&self, persona: &str, name: &str, text: &str) {
         if let Ok(room) = self.room() {
@@ -184,7 +219,7 @@ impl CallRoom for RoomSide {
         )
     }
     fn model_efforts(&self, model: &str) -> Vec<String> {
-        crate::models::efforts(model)
+        self.vault.efforts(model)
     }
     async fn completion_builder(
         &self,

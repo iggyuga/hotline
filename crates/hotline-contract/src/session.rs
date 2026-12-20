@@ -51,6 +51,11 @@ pub struct SessionInfo {
     #[serde(default)]
     #[ts(as = "Option<bool>", optional)]
     pub awaiting_subagents: bool,
+    /// The desk can hide activity for a main conversation started only to
+    /// hear the inbox. This does not change whether the session is busy.
+    #[serde(default)]
+    #[ts(as = "Option<bool>", optional)]
+    pub quiet_inbox: bool,
     /// Commands the teammate left running past the turns that started them:
     /// a server, a watcher. They do not change `state`: a teammate with a
     /// server up and nothing to do reads idle.
@@ -67,6 +72,37 @@ pub struct SessionInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub browser: Option<BrowserView>,
+    /// A move to another agent on its way, or the last one that did not
+    /// land, for the switcher's row. Held by the running desk only: a desk
+    /// that restarts mid-switch has the record it wrote, and nothing here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_switch: Option<AgentSwitch>,
+}
+
+/// A teammate's move to another agent (`session.set_backend`), as the
+/// switcher shows it on that agent's row: on its way, waiting for the turn
+/// in progress, or why it did not land. A start that fails puts the
+/// teammate back on the agent, model and effort it ran on before, so a
+/// failed switch is said here and not by moving the tick.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export, export_to = "contract.ts", optional_fields)]
+pub struct AgentSwitch {
+    /// The agent being moved to.
+    pub backend_id: String,
+    /// It waits for the turn in progress to end before it starts.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub waiting: bool,
+    /// Why it did not land: a failure kind of the desk's
+    /// (`startup`, `agent_auth`, `no_provider`, ...) or a refusal before
+    /// anything changed (`not_ready`, `no_agent`). Absent while on its way.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<String>,
+    /// The desk's own words for it, for the row's tooltip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub said: Option<String>,
 }
 
 /// Who is driving a teammate's desk browser.
@@ -385,6 +421,17 @@ pub struct ConfigChoice {
     /// it out of band. Absent where that is not known here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fast: Option<bool>,
+    /// The speeds a model runs at, as the Fast row a session on it would
+    /// offer them, by the desk's ids: Standard (`off`) first, then Fast
+    /// (`on`) and Ultrafast (`ultrafast`) where the model has them, each
+    /// with its name. So a model at rest shows the row its session would:
+    /// Fast alone is a switch, Fast and Ultrafast a choice of speeds. Only
+    /// speeds the model's agent can be told are listed. Absent for a model
+    /// with no speed beyond Standard, and where that is not known here;
+    /// `fast` still says whether it has one, for a client that knows only
+    /// the switch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speeds: Option<Vec<ConfigChoice>>,
 }
 
 /// Which of the person's accounts serves a model choice: a credential, by
@@ -480,6 +527,15 @@ pub struct BackendChoice {
     /// new on this desk, or its sign-in expired.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sign_in: Option<bool>,
+    /// Installed and never looked at on this desk, and being looked at now:
+    /// whether it wants a sign-in first is not known yet.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checking: Option<bool>,
+    /// The agent's own site, else its repository, for a link beside its
+    /// name: an `https` address to a named host, checked by the desk, which
+    /// the window opens in the person's browser. Absent when it has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub link: Option<String>,
 }
 
 /// What a harness offered the last time a session of it opened on this

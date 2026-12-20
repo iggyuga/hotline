@@ -4,7 +4,9 @@ The landing page: one static file, `public/index.html`, shown in still
 captures of the app, plus `og.png`, `favicon.svg`, `_headers`, `robots.txt`
 and `sitemap.xml`. The docs are built into `public/docs/` from `../docs-site`
 and are not tracked. Download links resolve against the latest GitHub
-release at load time, so a release needs no change here.
+release at load time; the version shown until then, or to a visitor the page
+cannot ask GitHub for, is written by `scripts/release_version.py --set` when
+a final release is cut.
 
 ```bash
 make site-deploy   # from the repo root: builds the docs, deploys Worker `hotline-site`
@@ -61,7 +63,8 @@ written at. It may also name:
   the voice bars are mid-swell;
 - `open`, the text of a thread line to open beside the tape;
 - `clicks`, what to press next, in order (a menu by its key's label, an entry
-  in it by its text);
+  in it by its text); a step with `seat` instead brings a line of what is
+  open, named by its text, to the top of its own scroll;
 - `clip`, an element to cut the shot to, with offsets, which leaves it a piece
   without a window frame;
 - `hide`, keys to leave out;
@@ -71,6 +74,11 @@ written at. It may also name:
   call key in the rail). The copy has no voice provider, so these are a stand-in:
   the script answers the window's `voice.status` itself and says this Mac hears
   speech.
+
+A shot that opens a teammate's menu goes last in `shots.json`: the menu's
+Model row asks the copy's desk what the teammate runs, which wakes its
+session, and a tape that hears from its session follows its newest line, so a
+later shot of that teammate would lose its place.
 
 `keys` at the top of `shots.json` names providers that get a placeholder key
 in the copy, so the window names their models from the bundled catalogue
@@ -92,6 +100,21 @@ node capture.mjs frame computer.png ../public/screens/computer-window.webp --tit
 
 The computer still on the page is `public/screens/computer-run.webp` from
 commit `a0312a70`.
+
+The picture at the top of the repository's README, `assets/hotline-desktop-phone.webp`,
+is `showcase/compose.html` drawn at 2x on no background, so it sits on GitHub's
+own page in light and dark: the `desktop` shot in `shots.json`, whole, with one
+phone screenshot at its corner, `phone-chat.png`, taken in the iOS simulator from
+the phone app paired to the same cut copy (`phone.png` is the team list from the
+same session, kept for other uses). `serve` keeps the copy's
+desk up for that (it prints the `hotline pair --json` command to invite the phone)
+until Ctrl-C, and `compose` draws the page:
+
+```bash
+node capture.mjs serve --room ~/path/to/room   # the cut copy, served until Ctrl-C
+node capture.mjs --only desktop                # site/showcase/desktop.png
+node capture.mjs compose                       # assets/hotline-desktop-phone.webp
+```
 
 ## Installers
 

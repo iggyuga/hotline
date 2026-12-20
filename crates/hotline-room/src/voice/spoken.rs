@@ -9,10 +9,39 @@
 use regex::{Captures, Regex};
 use std::sync::LazyLock;
 
-/// What a voice turn asks of the agent, after the person's words.
-pub const CONTRACT: &str = "[Voice call: answer naturally in <spoken>...</spoken>. Lead with the answer, in plain speech. Keep it short, as on the phone: a sentence or three, one word when that answers it. For a recap or a long result, say the main points and offer more instead of going through every item; go long only when asked. Never point at the chat in this version: the core decides after seeing the result. Bad habits: appending 'details are in the chat' to ordinary answers, repeating a reminder, or announcing a hand-off.
+/// The part of what a voice turn asks of the agent that is the same whether
+/// or not the desk acknowledges the turn for it.
+macro_rules! contract_head {
+    () => {
+        "[Voice call: answer naturally in <spoken>...</spoken>. Lead with the answer, in plain speech. Keep it short, as on the phone: a sentence or three, one word when that answers it. For a recap or a long result, say the main points and offer more instead of going through every item; go long only when asked. Never point at the chat in this version: the core decides after seeing the result. Bad habits: appending 'details are in the chat' to ordinary answers, repeating a reminder, or announcing a hand-off.
 Only when there is something to keep that speech cannot carry, add <written>...</written>: code, a table, a file or link, a substantial list or a long write-up. Make that result stand alone. For conversation, omit written: the spoken words are the written record, with no second answer to invent.
-Before a tool, begin with your own short spoken sentence naming the action when acknowledgement helps. Often just answer. State, code and results require a lookup. If cut off, answer the new words without repeating yourself.]";
+"
+    };
+}
+
+/// What a voice turn asks of the agent, after the person's words.
+pub const CONTRACT: &str = concat!(
+    contract_head!(),
+    "Before a tool, begin with one short spoken sentence naming what you are about to do. If it will take more than a quick lookup, set expectations with a coarse size — a moment, a couple of minutes, or a while — never an exact number of minutes or seconds. Once you have said that, work in silence until you finish. Often just answer. State, code and results require a lookup. If cut off, answer the new words without repeating yourself.]"
+);
+
+/// What a voice turn asks of the agent when the desk says a brief
+/// acknowledgement of the request aloud for it while it starts
+/// (`voice.acknowledge`). The desk's line is not in the prompt, since the
+/// turn is handed over before the line is written, so the agent is told one
+/// is coming and is not asked for an opening line of its own: the person
+/// would hear the request named twice. The desk may still say nothing (its
+/// fast model wrote no line, or not in time, or the agent spoke first), so
+/// the agent never refers to it.
+pub const ACKNOWLEDGED_CONTRACT: &str = concat!(
+    contract_head!(),
+    "The desk will say a brief acknowledgement of this request aloud for you as you start, so do not open with one of your own (no 'let me check', no restating the request) and never refer to it. Go straight to the work or the answer, and speak next when you have progress to report or the answer itself. State, code and results require a lookup. If cut off, answer the new words without repeating yourself.]"
+);
+
+/// Hotline's note to a call's teammate, left once per turn when its work has
+/// been silent long past its last spoken line. It is read with the next tool
+/// results, never steered in as the person's words.
+pub const OVERRUN_NUDGE: &str = "[Voice call: this work has been quiet for a while. Before your next tool call, speak one brief sentence with real progress — what's done and what's left — with no revised time estimate.]";
 
 mod context;
 pub use context::{CallContext, carries_more};
@@ -175,6 +204,9 @@ fn table(line: &str) -> bool {
 pub struct Spoken {
     /// Turn by turn says its own prose as it arrives; live work can still be rewritten.
     stream_opening: bool,
+    /// Whether the first spoken unit has already been emitted (only the very
+    /// first unit of a Turn-by-turn reply may flush early on a natural clause).
+    first_unit_sent: bool,
     tags: Tags,
     place: Place,
     /// A spoken version has begun.
@@ -196,6 +228,8 @@ pub struct Spoken {
     /// The opening: sentences from before any spoken version, held until the
     /// reply says whether it has one.
     held: Vec<String>,
+    /// A sentence was left out as no speech ([`not_speech`]).
+    dropped: bool,
 }
 
 /// How a reply that has been read to its end finishes being said.
@@ -298,6 +332,7 @@ impl Spoken {
             self.prose.push_str(&text);
             let sentences = take_sentences(&mut self.prose, false);
             self.gate(sentences, &mut out);
+            self.maybe_flush_opening_clause(&mut out);
         } else {
             // Not yet known: it waits for the rest of its line.
             self.pending = text;
@@ -327,20 +362,53 @@ impl Spoken {
         self.gate(sentences, out);
     }
 
+    /// Whether anything of the reply was left unsaid as not speech: code, a
+    /// table, or a sentence [`not_speech`] drops. A reply of which nothing
+    /// else was said is in the chat, and the call says so.
+    pub fn withheld(&self) -> bool {
+        self.visual || self.dropped
+    }
+
     /// Sentences of the spoken version are said; any other is held as the
-    /// opening, as far as the fallback reads.
+    /// opening, as far as the fallback reads. A sentence that is not speech
+    /// ([`not_speech`]) is neither.
     fn gate(&mut self, sentences: Vec<String>, out: &mut Vec<String>) {
         for sentence in sentences {
+            let sentence = without_control_tokens(&sentence);
+            if sentence.is_empty() || not_speech(&sentence) {
+                self.dropped = true;
+                continue;
+            }
             if self.place == Place::Spoken {
+                self.first_unit_sent = true;
                 out.push(sentence);
             } else if !self.visual && self.said < FALLBACK_SENTENCES {
                 self.said += 1;
                 if self.stream_opening {
+                    self.first_unit_sent = true;
                     out.push(sentence);
                 } else {
                     self.held.push(sentence);
                 }
             }
+        }
+    }
+
+    /// For the very first spoken unit of a Turn-by-turn reply, flushes a
+    /// natural opening clause early so TTS can start before a long opening
+    /// sentence finishes. Subsequent units wait for full sentences.
+    fn maybe_flush_opening_clause(&mut self, out: &mut Vec<String>) {
+        if !self.stream_opening || self.first_unit_sent {
+            return;
+        }
+        let allowed = self.place == Place::Spoken
+            || (self.place == Place::Before && !self.visual && self.said < FALLBACK_SENTENCES);
+        if !allowed {
+            return;
+        }
+        if let Some(clause) = take_opening_clause(&mut self.prose) {
+            self.first_unit_sent = true;
+            out.push(clause);
         }
     }
 }
@@ -619,6 +687,63 @@ fn common_in_order(a: &[String], b: &[String]) -> usize {
     row[b.len()]
 }
 
+/// A sentence less the control tokens a model leaks into its text
+/// (`<channel|>`, `<|"|>`): markup, removed before the sentence is judged
+/// or said ("No invoices were found.<channel|>" is said without it).
+pub fn without_control_tokens(sentence: &str) -> String {
+    static CONTROL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"<\|[^<>\n]{0,40}\|>|<[A-Za-z_]{1,30}\|>").expect("fixed control token")
+    });
+    CONTROL.replace_all(sentence, "").trim().to_string()
+}
+
+/// Whether a sentence of a reply is not speech, and is left out when the
+/// reply is said on a call (the chat keeps it, and the call points to it).
+/// A fixed rule, never a model, and it only removes: a key a program wrote
+/// and its value ("outcome: type: done", "tool_name: schedule"), markup
+/// alone, a link alone, or code (an inline code span alone, a shell line, an
+/// object of keys and values). A label a person writes is speech, with its
+/// value or a sentence after it ("Status: green", "Note: the build
+/// passed."). Control tokens are taken out first
+/// ([`without_control_tokens`]).
+pub fn not_speech(sentence: &str) -> bool {
+    fn rule(pattern: &str) -> Regex {
+        Regex::new(pattern).expect("fixed speech rule")
+    }
+    static ITEM: LazyLock<Regex> = LazyLock::new(|| rule(r"^(?:[-*+•]|\d{1,3}[.)])\s+"));
+    static KEY_VALUE: LazyLock<Regex> = LazyLock::new(|| {
+        rule(
+            r"^[*_`]*([A-Za-z][A-Za-z0-9_-]*(?: [A-Za-z0-9_-]+){0,2})[*_`]*\s*[:=][*_`]*(?:\s+(.*))?$",
+        )
+    });
+    static TAG: LazyLock<Regex> = LazyLock::new(|| rule(r"<[^<>\n]{1,80}>"));
+    static LINK: LazyLock<Regex> = LazyLock::new(|| {
+        rule(r"(?i)^[<(\[]?(?:https?://|www\.)\S+?[>)\]]?[.,;:]?$|^\[[^\]\n]*\]\([^)\s]+\)[.,;:]?$")
+    });
+    static CODE: LazyLock<Regex> = LazyLock::new(|| {
+        rule(r#"^`[^`]+`[.,;:]?$|\{[^{}\n]*[:=][^{}\n]*\}|^\[\s*[\[{"].*\][.,;]?$|^\$\s+\S"#)
+    });
+    let text = sentence.trim();
+    let text = ITEM.replace(text, "");
+    let text = text.trim();
+    if text.is_empty() {
+        return false;
+    }
+    if LINK.is_match(text) || CODE.is_match(text) {
+        return true;
+    }
+    if TAG.is_match(text) && !TAG.replace_all(text, "").chars().any(char::is_alphanumeric) {
+        return true;
+    }
+    let Some(found) = KEY_VALUE.captures(text) else {
+        return false;
+    };
+    // A key as a program writes one: one word, in lower case, snake case
+    // or camel case ("outcome", "tool_name", "requestId").
+    let key = &found[1];
+    !key.contains(' ') && (key.starts_with(|c: char| c.is_ascii_lowercase()) || key.contains('_'))
+}
+
 /// What is sent to speech for a sentence: the words a person would say for
 /// what is written. Markdown and code marks go, a link is said as "a link",
 /// and money, percentages and arrows are said as words. The line shown on the
@@ -717,6 +842,80 @@ pub fn take_sentences(pending: &mut String, finished: bool) -> Vec<String> {
     out
 }
 
+/// Minimum size before the first spoken unit of a Turn-by-turn reply may flush
+/// early at a natural clause boundary. Keeps short lead-ins ("Well,", "Sure,")
+/// from clipping prosody while getting long first sentences into TTS sooner.
+const OPENING_CLAUSE_MIN_WORDS: usize = 6;
+const OPENING_CLAUSE_MIN_CHARS: usize = 32;
+
+/// Cuts one opening clause from `pending` when a natural clause boundary
+/// (`, `, `; `, `: `, ` — `, ` - `) follows at least [`OPENING_CLAUSE_MIN_WORDS`]
+/// words and [`OPENING_CLAUSE_MIN_CHARS`] characters, outside parentheses and
+/// formatted numbers.
+pub fn take_opening_clause(pending: &mut String) -> Option<String> {
+    let bytes = pending.as_bytes();
+    let mut paren_depth: usize = 0;
+    let mut prev: Option<char> = None;
+    let mut chars = pending.char_indices().peekable();
+    while let Some((at, c)) = chars.next() {
+        match c {
+            '(' => {
+                paren_depth += 1;
+                prev = Some(c);
+                continue;
+            }
+            ')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                prev = Some(c);
+                continue;
+            }
+            _ => {}
+        }
+        if paren_depth > 0 {
+            prev = Some(c);
+            continue;
+        }
+        let next = chars.peek().copied();
+        let boundary_end = match c {
+            ',' => {
+                let after = next.is_some_and(|(_, n)| n == ' ');
+                let next_after_space =
+                    next.and_then(|(n_at, n_c)| pending[n_at + n_c.len_utf8()..].chars().next());
+                let numeric = prev.is_some_and(|p| p.is_ascii_digit())
+                    && next_after_space.is_some_and(|n| n.is_ascii_digit());
+                (after && !numeric).then_some(at + c.len_utf8())
+            }
+            ';' | ':' => next
+                .is_some_and(|(_, n)| n.is_whitespace())
+                .then_some(at + c.len_utf8()),
+            '—' => next
+                .is_some_and(|(_, n)| n == ' ')
+                .then_some(at + c.len_utf8()),
+            '-' if prev == Some(' ') => next
+                .is_some_and(|(_, n)| n == ' ')
+                .then_some(at + c.len_utf8()),
+            _ => None,
+        };
+        if let Some(end) = boundary_end {
+            let candidate = pending[..end].trim();
+            if candidate.chars().count() >= OPENING_CLAUSE_MIN_CHARS
+                && candidate.split_whitespace().count() >= OPENING_CLAUSE_MIN_WORDS
+                && !candidate.is_empty()
+            {
+                let out = candidate.to_string();
+                let mut drain_to = end;
+                while drain_to < bytes.len() && bytes[drain_to].is_ascii_whitespace() {
+                    drain_to += 1;
+                }
+                pending.drain(..drain_to);
+                return Some(out);
+            }
+        }
+        prev = Some(c);
+    }
+    None
+}
+
 /// The longest piece sent to speech at once. A run-on sentence is cut at a
 /// comma-like pause, else a space, so no one request nears the audio limit.
 pub const SPOKEN_PIECE: usize = 300;
@@ -766,6 +965,106 @@ mod tests {
             Ending::Spoken(rest) | Ending::Untagged(rest) => out.extend(rest),
         }
         out
+    }
+
+    /// Lines a teammate's model wrote that are not speech are left out of
+    /// what a call says, by the fixed rule and never reworded; prose around
+    /// them is said as written (the voice bench said "...at four. outcome:
+    /// type: done" aloud).
+    #[test]
+    fn lines_that_are_not_speech_are_left_out_of_what_is_said() {
+        for junk in [
+            "outcome: type: done",
+            "outcome:",
+            "activity: thinking outcome:",
+            "type: done",
+            "tool_name: schedule",
+            "requestId: 4f2a",
+            "- state: failed",
+            "</outcome>",
+            "<channel|>",
+            "<br/>",
+            "https://example.com/pr/12",
+            "<https://example.com/pr/12>",
+            "[the PR](https://example.com/pr/12)",
+            "`cargo test -p hotline-voice`",
+            r#"{"type": "done"}"#,
+            "outcome{type:call,message:Failed to send the note.,state:failed}",
+            "$ make check",
+        ] {
+            assert!(not_speech(junk), "{junk}");
+        }
+        for speech in [
+            "Okay, I've set a reminder to call the dentist at four.",
+            "Note: the build passed on both machines.",
+            "Two things: the build is green and the tests pass.",
+            "Here's what I found: nothing yet.",
+            "The meeting is at 4:30.",
+            "It's on https://example.com if you want it.",
+            "Shall I send it?",
+            "Yes.",
+            "3. Then we ship it.",
+            "Two things:",
+            "Status: green",
+            "- Tests: 42 passed",
+            "Total: 42 dollars",
+            "**Status:** green",
+        ] {
+            assert!(!not_speech(speech), "{speech}");
+        }
+        // A person's terse answer is said whole, facts and all.
+        assert_eq!(
+            said(&[
+                "<spoken>Here's where it stands.\nStatus: green\nTests: 42 passed\nTotal: 42 dollars</spoken>"
+            ]),
+            [
+                "Here's where it stands.",
+                "Status: green",
+                "Tests: 42 passed",
+                "Total: 42 dollars"
+            ]
+        );
+        assert_eq!(
+            said(&["Okay, I've set a reminder to call the dentist at four. outcome: type: done"]),
+            ["Okay, I've set a reminder to call the dentist at four."]
+        );
+        assert_eq!(
+            said(&["<spoken>It's done.\nstatus: ok\nhttps://example.com/x</spoken>"]),
+            ["It's done."]
+        );
+        // A model's control token is markup: taken out, and the words kept
+        // (the voice bench dropped "No invoices were found..." whole once).
+        assert_eq!(
+            said(&["No invoices were found in your inbox.<channel|>"]),
+            ["No invoices were found in your inbox."]
+        );
+        assert_eq!(
+            said(&[
+                "I found that Dana is not a teammate in this room.\noutcome{type:<|\"|>call<|\"|>,message:<|\"|>Failed to send the note.<|\"|>,state:<|\"|>failed<|\"|>}"
+            ]),
+            ["I found that Dana is not a teammate in this room."]
+        );
+        let mut spoken = Spoken::streaming();
+        let mut out = spoken.push("outcome:\n  type: done\n<channel|>\n");
+        match spoken.finish() {
+            Ending::Spoken(rest) | Ending::Untagged(rest) => out.extend(rest),
+        }
+        assert!(out.is_empty(), "{out:?}");
+        assert!(
+            spoken.withheld(),
+            "nothing was left, so the call says it is in the chat"
+        );
+        let mut terse = Spoken::streaming();
+        terse.push("Here's where it stands.\nStatus: green\n");
+        terse.finish();
+        assert!(
+            !terse.withheld(),
+            "nothing was left out, so nothing is pointed to"
+        );
+        let mut plain = Spoken::streaming();
+        plain.push("It's done.");
+        plain.finish();
+        assert!(!plain.withheld());
     }
 
     /// What the chat is shown of a reply streamed in these chunks.
@@ -1194,6 +1493,81 @@ mod tests {
             ("```rust", ""),
         ] {
             assert_eq!(speech_text(written), spoken, "{written}");
+        }
+    }
+
+    #[test]
+    fn opening_clause_flushes_first_long_sentence_early_and_keeps_later_sentences_whole() {
+        let mut spoken = Spoken::streaming();
+        // Short lead-in must not flush early.
+        assert_eq!(spoken.push("<spoken>Well, "), [] as [String; 0]);
+        assert_eq!(spoken.push("I checked the branch, "), [] as [String; 0]);
+        // Once >= 6 words and >= 32 chars pass a comma + space, the first clause flushes.
+        assert_eq!(
+            spoken.push("and looked at the voice pipeline, and "),
+            ["Well, I checked the branch, and looked at the voice pipeline,"]
+        );
+        // The rest of sentence 1 waits for its full stop even across another comma.
+        assert_eq!(
+            spoken.push("after checking the logs, it is clean. "),
+            ["and after checking the logs, it is clean."]
+        );
+        // Second sentence never splits on a comma, even when long.
+        assert_eq!(
+            spoken.push("Then I checked the second file in detail, and "),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            spoken.push("nothing else broke.</spoken>"),
+            ["Then I checked the second file in detail, and nothing else broke."]
+        );
+        assert_eq!(spoken.finish(), Ending::Spoken(Vec::new()));
+    }
+
+    #[test]
+    fn opening_clause_skips_parentheticals_and_formatted_numbers() {
+        let mut spoken = Spoken::streaming();
+        assert_eq!(
+            spoken.push(
+                "<spoken>I found roughly 1, 2, 3, and 4, 5, 6 items (including the old ones, which "
+            ),
+            [] as [String; 0]
+        );
+        assert_eq!(
+            spoken.push("we can delete) — and "),
+            [
+                "I found roughly 1, 2, 3, and 4, 5, 6 items (including the old ones, which we can delete) —"
+            ]
+        );
+        assert_eq!(
+            spoken.push("all of them look safe.</spoken>"),
+            ["and all of them look safe."]
+        );
+    }
+
+    #[test]
+    fn contract_asks_for_coarse_scope_before_tools_and_defines_overrun_nudge() {
+        assert!(CONTRACT.contains("a moment, a couple of minutes, or a while"));
+        assert!(CONTRACT.contains("work in silence"));
+        assert!(OVERRUN_NUDGE.contains("what's done and what's left"));
+    }
+
+    /// With the desk acknowledging, the turn is asked for no opening line of
+    /// its own and told why; everything else it is asked is the same.
+    #[test]
+    fn an_acknowledged_turn_is_told_the_desk_opens_it_and_asked_for_no_opening() {
+        let head = CONTRACT.split("Before a tool,").next().unwrap();
+        assert!(ACKNOWLEDGED_CONTRACT.starts_with(head));
+        assert!(!ACKNOWLEDGED_CONTRACT.contains("Before a tool"));
+        assert!(!ACKNOWLEDGED_CONTRACT.contains("set expectations"));
+        for rule in [
+            "The desk will say a brief acknowledgement of this request aloud for you",
+            "do not open with one of your own",
+            "never refer to it",
+            "Go straight to the work or the answer",
+            "speak next when you have progress to report or the answer itself",
+        ] {
+            assert!(ACKNOWLEDGED_CONTRACT.contains(rule), "{rule}");
         }
     }
 }

@@ -159,7 +159,7 @@ only carries visitors to your desktops. It takes the room's lock and claims
 the secret store, because Remote's TLS and Noise identities live there,
 then opens Remote and its loopback Door, and nothing else: no room stream,
 vault, index, scheduler, session, driver, MCP, skills, computer, voice,
-model catalogue or importer, and it reads no provider key. Nothing of a
+model catalogue or backups, and it reads no provider key. Nothing of a
 room is created in the data directory.
 
 Its Door answers `hotline status` (which says `runs relay`, the address and
@@ -498,8 +498,38 @@ archive for this architecture, checks its SHA-256 against the release's
 checksums, and swaps the binary with an atomic rename; no unit or room is
 written. A running unit is restarted and checked, and a failed start restores
 the previous binary. Rollback restores the executable, not what a newer
-release may have changed in the room, so back the room up first. Without root
+release may have changed in the room, so back the room up first
+(`hotline backup`). Without root
 it prints the `sudo` command to run; `--check` never needs root.
+
+## Back up and restore
+
+```sh
+sudo -u hotline hotline backup /var/backups/hotline/desk.hotlinebackup
+sudo systemctl stop hotline
+sudo -u hotline hotline restore /var/backups/hotline/desk.hotlinebackup --data /var/lib/hotline/room
+sudo systemctl start hotline
+```
+
+`hotline backup [<file>]` writes one `.hotlinebackup` file of the desk's
+teammates, conversations, settings and files; without a name it is
+`Hotline-backup-<desk>-<date>.hotlinebackup` in the current folder. A
+running desk writes it itself, over its Door, as one moment while turns go
+on, so the account running the desk must be able to write that folder. With
+no desk running, the command reads the room itself under the room's lock.
+
+`hotline restore <file>` refuses while the desk runs: stop it first. It
+reads the whole file and checks it, says what it holds and what it
+replaces, whether this desk made it (a file it did not make comes back
+with no grants, on Hotline Agent under fresh ids, its schedules ended and
+programs left out, and the desk held until `hotline restore --release`), and what of the desk
+the restore would lose, and asks for `restore` to be typed (or takes `--yes`). It saves the
+desk as it was under `backups/` in the data directory, puts the backup's
+data in place, and leaves the desk's secrets, devices, links and identity as
+they are. Run both as the account the desk runs as: a room another account
+owns is refused. Name the room with `--data` when the desk is stopped, since
+no running desk says where it is. What is and is not in a backup, and how a
+file is checked, is [backup.md](backup.md).
 
 ## The secret store
 
@@ -517,7 +547,7 @@ more: encrypt the volume, and its snapshots and backups
 ## One desk per room
 
 `serve` takes the room's lock before it opens anything. A second `serve`,
-the desktop app, or `hotline-import` on the same data directory is refused
+the desktop app, or `hotline restore` on the same data directory is refused
 while it runs. The lock goes with the process, however it ends.
 
 A boot that cannot finish ends `serve` with exit status 1 and one line on
@@ -557,6 +587,8 @@ is dropped. None of this is exactly-once. A desk killed outright
 | `secrets/` | The file store, 0700, one 0600 file per record. |
 | `pending.json` | Lines kept by the last stop for the next start; absent otherwise. |
 | `desk-browser/` | Each teammate's browser storage (cookies, sign-ins, cache), a folder each; a deleted teammate's goes with it. |
+| `backups/` | The newest three backups a restore made of the desk as it was; `state.json`, the last backup and restore; `made-here.json`, the digests of the backups this desk wrote; `held.json` while restored teammates are held (`hotline restore --release`). |
+| `.restore/` | A restore waiting for the desk to start, or one cut short; finished and removed at the next start. |
 
 ## Desktop client library
 
@@ -593,7 +625,23 @@ preserves the prior route; a valid array with no relay clears it. Newer
 hello discoveries take precedence across concurrent bridge sessions.
 
 The bridge exposes a watch receiver in `state`. Its wire connection reconnects
-with backoff from 250 ms to 30 seconds and resubscribes for fresh snapshots.
+with jittered backoff (±20%) from half a second, doubling to 30 seconds, and
+every five minutes once the desk has been away five (`remote/backoff.rs`,
+shared with the linked-desk dialer); a connection that stood ten seconds
+starts it over when it closes, so a desk that says hello and drops at once is
+dialled no faster than one that never answers. When the window's own
+connection to a desk opens, that desk's linked-desk dialer, if it is waiting,
+dials at once instead of finishing its wait; one whose dial was still failing
+when it opened dials again as soon as that dial fails. The waits run on the monotonic
+clock, which on macOS (`CLOCK_UPTIME_RAW`) stands still while the computer
+sleeps: a wait cut by sleep finishes its remainder after wake.
+It resubscribes for fresh snapshots. The state says `connecting` for the first
+dial and after a drop, then `unreachable` once, and stays there while the desk
+is dialled again: it moves only when the desk does, so the shell's list is not
+sent again for every try. A `client.hello` sent while the desk is away, or caught
+unanswered by a drop, is held, not refused, and answered once by the desk
+when it returns; other commands are told
+at once that the desk is unreachable.
 An interrupted command returns an uncertain-outcome error and is never replayed.
 The shell should use the state to disable actions while the desk is unreachable.
 A rejection authenticated by the pinned desk changes state to `revoked` and ends
@@ -619,9 +667,7 @@ Upload calls must stay on the socket that started them. Up to eight uploads can
 be staged on it; cancellation or disconnect removes unfinished files. Finish
 publishes a complete file without replacing an existing destination. Browse
 refuses directories over 10,000 entries; select a more specific server path.
-A completed upload's path can be passed to attachments. For room import,
-create the destination tree with `files.mkdir`, upload its files, and pass the
-server directory to `room.import`.
+A completed upload's path can be passed to attachments.
 Existing `file.read` still reads sent files by message ID.
 
 `computer.cookies.push` takes `personaId` and `transfer` containing `sourceId`

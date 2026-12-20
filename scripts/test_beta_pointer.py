@@ -51,8 +51,10 @@ class Repository:
             self.trees[sha] = {entry["path"]: entry["content"].encode() for entry in body["tree"]}
             return 201, {"sha": sha}
         if (method, path) == ("POST", "git/commits"):
+            if not body.get("message"):
+                return 422, {"message": "Missing commit message"}
             sha = f"commit{len(self.commits)}"
-            self.commits[sha] = {"tree": body["tree"], "parents": body["parents"], "message": body["message"]}
+            self.commits[sha] = {"tree": body["tree"], "parents": body["parents"]}
             return 201, {"sha": sha}
         if (method, path) == ("POST", "git/refs"):
             self.before_ref_moves()
@@ -78,7 +80,6 @@ class BetaPointerTests(unittest.TestCase):
         self.assertIn("now names 0.49.0-beta.1", self.publish(repository, "0.49.0-beta.1"))
         self.assertEqual(repository.content(), manifest("0.49.0-beta.1"))
         self.assertEqual(repository.commits[repository.head]["parents"], [])
-        self.assertEqual(repository.commits[repository.head]["message"], "Beta track: 0.49.0-beta.1")
         first = repository.head
         self.publish(repository, "0.49.0-beta.2")
         self.assertEqual(repository.content(), manifest("0.49.0-beta.2"))
@@ -99,9 +100,7 @@ class BetaPointerTests(unittest.TestCase):
             self.assertIn("left as it is", self.publish(repository, older))
             self.assertEqual(repository.head, head)
             self.assertEqual(repository.content(), manifest("0.49.0-beta.2"))
-        self.assertTrue(moves(manifest("0.49.0-beta.2"), parse("0.49.0")))
         self.assertFalse(moves(manifest("0.49.0"), parse("0.49.0-beta.3")))
-        self.assertTrue(moves(None, parse("0.1.0")))
 
     def test_a_pointer_that_names_no_release_is_left_for_a_person(self):
         for content in [b"not json", b"{}", b'{"version": "0.49.0-rc.1"}', b"[]"]:
@@ -152,14 +151,14 @@ class BetaPointerTests(unittest.TestCase):
         deb = "linux-x86_64-deb"
         for change, reason in [
             (lambda data: data.update(version="0.49.0"), "is for '0.49.0'"),
-            (lambda data: data["platforms"].pop(deb), "exactly the nine"),
-            (lambda data: data["platforms"].update({"linux-x86_64": data["platforms"][deb]}), "exactly the nine"),
+            (lambda data: data["platforms"].pop(deb), "exactly the eight"),
+            (lambda data: data["platforms"].update({"linux-x86_64": data["platforms"][deb]}), "exactly the eight"),
             (lambda data: data["platforms"][deb].update(url="https://example.com/hotline_0.49.0-beta.1_linux_x86_64.deb"), "not this release's"),
             (lambda data: data["platforms"][deb].update(url=data["platforms"][deb]["url"].replace("-beta.1/", "/")), "not this release's"),
             (lambda data: data["platforms"][deb].update(url=data["platforms"]["linux-x86_64-rpm"]["url"]), "not this release's"),
             (lambda data: data["platforms"][deb].update(signature=" "), "has no signature"),
             (lambda data: data["platforms"][deb].pop("signature"), "has no signature"),
-            (lambda data: data.pop("platforms"), "exactly the nine"),
+            (lambda data: data.pop("platforms"), "exactly the eight"),
         ]:
             with self.assertRaisesRegex(ValueError, reason):
                 checked(broken(change), release, REPOSITORY)

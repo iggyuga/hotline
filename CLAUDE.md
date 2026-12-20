@@ -43,6 +43,18 @@ not George.
    examples are `bubble` and `secrets` on Persona in
    `session/look/tests.rs`, and the `talking` activity phase needing a mood in
    `FaceMark.tsx`.
+   Since 0.52 upstream has its own faces (DiceBear recipes, `make_face`,
+   blinking `poses`); the fork's looks sit on top: a teammate with a look
+   draws the fork's face, one without draws upstream's. The status mark now
+   lives in `ui/src/components/StatusPill.tsx` (it takes `personaId` for
+   `FaceMark`), and the teammate's settings are a menu page in `Teammate.tsx`
+   (job title under the name, `FaceSection` above Permissions). Avatars
+   sits in Settings' Teammates group after Computer;
+   `ui/tests/settings-system.test.tsx` lists it in the rail's order.
+   `make check` wants cargo-nextest at the version the Makefile pins. Its
+   `scripts/` Python tests need Python 3.10+ (the Mac's 3.9 fails on
+   `int | None`), and `bun audit` may stop on an upstream advisory; run
+   fmt, clippy and `cargo nextest run --workspace` directly when it does.
 5. Commit the merge, push `mine`.
 6. `make build`, which writes `target/release/bundle/macos/Hotline.app`.
 7. Install: quit the running app with

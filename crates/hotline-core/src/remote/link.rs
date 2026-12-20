@@ -10,10 +10,12 @@
 //! permits its roster, its messages and nothing else.
 //!
 //! The channel is durable by being dialed again: a dial that fails waits
-//! with jittered backoff and tries again, for as long as the link exists.
+//! with jittered backoff and tries again, for as long as the link exists,
+//! every five minutes once the other desk has been away five (`backoff.rs`).
 //! Messages meanwhile wait in each desk's exchange queue. An authenticated
 //! refusal from the other desk means it ended the link, and this side ends
 //! it too.
+use super::backoff::Dialled;
 use super::client::{Client, OpenError};
 use super::server::Seat;
 use super::*;
@@ -64,12 +66,18 @@ impl Remote {
                         .collect()
                 });
                 DeskLink {
+                    own_name: (record.shown() != record.name).then(|| record.name.clone()),
+                    name: record.shown(),
+                    their_side: links.theirs(&record.desk_id),
+                    this_desk_id: self.status_desktop_id(),
+                    asking: record.asking,
+                    asked: record.asked_at.is_some(),
                     desk_id: record.desk_id,
-                    name: record.name,
                     dials: record.dials,
                     state,
                     error,
                     teammates,
+                    takes_messages: !record.paused,
                 }
             })
             .collect())
@@ -152,6 +160,13 @@ impl Remote {
                 dials: true,
                 key: None,
                 teammates: Vec::new(),
+                paused: false,
+                called: None,
+                whole: false,
+                asked_at: None,
+                declined_at: None,
+                asking: false,
+                ask_open: false,
             },
         )?;
         // A link made again after an unlink starts from nothing.
@@ -199,6 +214,13 @@ impl Remote {
                 dials: false,
                 key: Some(key.to_string()),
                 teammates: Vec::new(),
+                paused: false,
+                called: None,
+                whole: false,
+                asked_at: None,
+                declined_at: None,
+                asking: false,
+                ask_open: false,
             },
         )?;
         Ok(json!({"deskId": self.status_desktop_id(), "name": desktop_name()}))
@@ -226,6 +248,25 @@ impl Remote {
             let _ = tokio::time::timeout(STEP_WITHIN * 2, self.say_goodbye(desk_id)).await;
         }
         room.unlinked(desk_id).await
+    }
+
+    /// This desk's side of a link's "Allow cross-desk communications"
+    /// (`inbox/across.rs`, `session/links/comms.rs`).
+    pub async fn take_messages(&self, desk_id: &str, on: bool, quiet: bool) -> Result<(), String> {
+        let Agents { room, .. } = self.agents()?;
+        room.take_messages(desk_id, on, quiet).await
+    }
+
+    /// The person's answer to a linked desk's ask to turn this side on.
+    pub async fn answer_comms(&self, desk_id: &str, allow: bool) -> Result<(), String> {
+        let Agents { room, .. } = self.agents()?;
+        room.answer_comms(desk_id, allow).await
+    }
+
+    /// The person's own name for a linked desk here (`linked::rename`).
+    pub fn rename_link(&self, desk_id: &str, name: &str) -> Result<DeskLink, String> {
+        linked::rename(&self.agents()?.log, desk_id, name, &desktop_name())?;
+        self.desk_link(desk_id)
     }
 
     async fn say_goodbye(&self, desk_id: &str) -> Result<(), OpenError> {
@@ -285,25 +326,28 @@ impl Remote {
             let Ok(Agents { log, room, .. }) = remote.agents() else {
                 return;
             };
-            let mut tries = 0u32;
-            loop {
-                if !linked::record(log, &desk_id).is_some_and(|record| record.dials) {
-                    return;
+            // Waits out the schedule between dials, or until this computer's
+            // owner session reaches that desk, which says it is back.
+            super::backoff::keep_dialing(&desk_id, &cancel, || {
+                // Each dial borrows what the task owns.
+                let (remote, desk_id, cancel, links) = (&remote, &desk_id, &cancel, &links);
+                async move {
+                if !linked::record(log, desk_id).is_some_and(|record| record.dials) {
+                    return Dialled::Stop;
                 }
                 let opened = tokio::select! {
                     biased;
-                    () = cancel.cancelled() => return,
-                    opened = remote.open_link(&desk_id) => opened,
+                    () = cancel.cancelled() => return Dialled::Stop,
+                    opened = remote.open_link(desk_id) => opened,
                 };
                 match opened {
+                    // Unlinked while this dial was opening: the channel is
+                    // dropped unused, and nothing of the link is made again.
+                    Ok(_) if cancel.is_cancelled() => Dialled::Stop,
                     Ok(channel) => {
                         let opened = tokio::time::Instant::now();
                         session(remote.clone(), channel, desk_id.clone(), cancel.clone()).await;
-                        // A channel that stood a while starts the backoff over;
-                        // one closed at once is a desk refusing, and waits longer.
-                        if opened.elapsed() > STEP_WITHIN {
-                            tries = 0;
-                        }
+                        Dialled::Stood(opened.elapsed())
                     }
                     // Only the pinned desk can say this, and it says it when
                     // its link record is gone: it ended the link.
@@ -311,34 +355,31 @@ impl Remote {
                     // loop goes on, and the next refusal tries again.
                     Err(OpenError::Revoked) => {
                         if cancel.is_cancelled() {
-                            return;
+                            return Dialled::Stop;
                         }
-                        match room.unlinked(&desk_id).await {
-                            Ok(()) => return,
+                        match room.unlinked(desk_id).await {
+                            Ok(()) => Dialled::Stop,
                             Err(error) => {
                                 eprintln!("[link] {desk_id} could not be ended here: {error}");
                                 links.closed(
-                                    &desk_id,
+                                    desk_id,
                                     None,
                                     Some(format!(
                                         "That desk ended the link, and this desk could not end it too: {error}"
                                     )),
                                 );
+                                Dialled::Failed
                             }
                         }
                     }
                     Err(error) => {
-                        links.closed(&desk_id, None, Some(error.to_string()));
+                        links.closed(desk_id, None, Some(error.to_string()));
+                        Dialled::Failed
                     }
                 }
-                let wait = Duration::from_millis((500u64 << tries.min(6)).min(30_000));
-                tries = tries.saturating_add(1);
-                let jitter = 0.8 + (f64::from(Uuid::new_v4().as_bytes()[0]) / 255.0) * 0.4;
-                tokio::select! {
-                    () = cancel.cancelled() => return,
-                    () = tokio::time::sleep(wait.mul_f64(jitter)) => {}
                 }
-            }
+            })
+            .await;
         });
     }
 
@@ -494,25 +535,37 @@ async fn session<S>(
     let mut channel = channel.limited(FRAME_MAX);
     let mut throttled = false;
     let (calls, mut waiting) = mpsc::channel::<Call>(32);
-    let generation = links.opened(&desk_id, calls);
+    // A link ended while this channel was opening is not registered again.
+    let Some(generation) = links.opened_while(&desk_id, &cancel, calls) else {
+        return;
+    };
     let mut answers: HashMap<i64, oneshot::Sender<Result<Value, CallError>>> = HashMap::new();
     let mut next = 0i64;
-    let mut published: Option<Vec<LinkedTeammate>> = None;
+    let mut published: Option<(Vec<LinkedTeammate>, Option<crate::contract::LinkSide>)> = None;
     let mut roster = tokio::time::interval(ROSTER_EVERY);
     let mut ping = tokio::time::interval(PING_EVERY);
     ping.tick().await;
     let mut heard = tokio::time::Instant::now();
     // The roster goes before anything else that crosses: a message names its
     // sender, and the other desk takes only senders it has been shown. It is
-    // the channel's hello too: its `features` say what this desk takes.
+    // the channel's hello too: its `features` say what this desk takes, and
+    // `comms` this desk's side of the link's switch. While either side is
+    // off it names nobody.
+    let nudge = links.nudger(&desk_id);
     let mut publish = |next: &mut i64| {
-        let now = room.federation_roster_entries();
+        let now = (
+            room.federation_roster_entries(&desk_id),
+            room.link_side(&desk_id),
+        );
         if published.as_ref() == Some(&now) {
             return None;
         }
         *next += 1;
-        let frame = json!({"id": *next, "cmd": "federation.roster",
-            "params": {"teammates": now, "features": linked::FEATURES}});
+        let mut params = json!({"teammates": now.0, "features": linked::FEATURES});
+        if let Some(side) = now.1 {
+            params["comms"] = json!(side);
+        }
+        let frame = json!({"id": *next, "cmd": "federation.roster", "params": params});
         published = Some(now);
         Some(frame)
     };
@@ -522,6 +575,7 @@ async fn session<S>(
             biased;
             () = cancel.cancelled() => break None,
             _ = roster.tick() => frames.extend(publish(&mut next)),
+            () = nudge.notified() => frames.extend(publish(&mut next)),
             call = waiting.recv() => {
                 let Some(call) = call else { break None };
                 frames.extend(publish(&mut next));

@@ -13,6 +13,8 @@ pub(super) fn command(
     command: &str,
     workspace: &Path,
     folders: &[(PathBuf, bool)],
+    identities: &[(PathBuf, String)],
+    run: &super::RunEnv,
 ) -> Result<Command, String> {
     let workspace = workspace
         .canonicalize()
@@ -54,7 +56,8 @@ pub(super) fn command(
     ] {
         env.push((name, home.join(relative).into_os_string()));
     }
-    let mut setup = String::from("umask 077; mkdir -p -- \"$HOME\" \"$TMPDIR\" || exit; ");
+    let mut setup = super::identity_checks(identities)?;
+    setup.push_str("umask 077; mkdir -p -- \"$HOME\" \"$TMPDIR\" || exit; ");
     if let Some(host_home) = host_home {
         if runtimes.contains(&host_home.join(".rustup/toolchains"))
             && runtimes.contains(&host_home.join(".rustup/settings.toml"))
@@ -81,6 +84,18 @@ pub(super) fn command(
             break;
         }
     }
+    // The teammate's grants for its shell, after the shell's own names so
+    // the fixed list is what a grant cannot replace (the vault refuses
+    // those names too), and the proxy's CA for the setup below.
+    for (name, value) in &run.vars {
+        if !env.iter().any(|(fixed, _)| fixed == name) {
+            env.push((name.as_str(), value.into()));
+        }
+    }
+    if let Some(ca) = &run.ca_pem {
+        env.push(("HOTLINE_PROXY_CA", ca.into()));
+        setup.push_str(&super::ca_setup("cat /private/etc/ssl/cert.pem"));
+    }
     // env runs after Seatbelt, so even an environment value added by a caller
     // cannot reach the command. The launcher's own environment is also empty.
     process.args(["/usr/bin/env", "-i"]);
@@ -97,8 +112,24 @@ pub(super) fn command(
     Ok(process)
 }
 
+/// Seatbelt enforcement is a booted-kernel invariant of `/usr/bin/sandbox-exec`:
+/// once verified in this process it stays verified; failures are never cached.
+static VERIFIED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+#[cfg(test)]
+thread_local! {
+    static PROBE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(super) fn available() -> Result<(), String> {
-    probe(Path::new("/usr/bin/sandbox-exec"))
+    if VERIFIED.load(std::sync::atomic::Ordering::Acquire) {
+        return Ok(());
+    }
+    #[cfg(test)]
+    PROBE_CALLS.with(|calls| calls.set(calls.get() + 1));
+    probe(Path::new("/usr/bin/sandbox-exec"))?;
+    VERIFIED.store(true, std::sync::atomic::Ordering::Release);
+    Ok(())
 }
 
 fn probe(executable: &Path) -> Result<(), String> {
@@ -135,7 +166,7 @@ fn probe(executable: &Path) -> Result<(), String> {
                 return Ok(());
             }
             Ok(Some(_)) | Err(_) => return Err(UNAVAILABLE.to_string()),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(2)),
             Ok(None) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -274,8 +305,9 @@ fn quote(path: &Path) -> String {
 }
 
 /// The policy: runtimes read-only, each granted folder read-only or
-/// read-write, the workspace read-write. Seatbelt checks the resolved path,
-/// so a symlink inside a folder that points elsewhere opens nothing.
+/// read-write, the workspace read-write, with no writable root itself (or a
+/// folder above one) removable or replaceable. Seatbelt checks the resolved
+/// path, so a symlink inside a folder that points elsewhere opens nothing.
 fn profile(workspace: &Path, runtimes: &[PathBuf], folders: &[(PathBuf, bool)]) -> String {
     let mut policy = String::from(
         r#"(version 1)
@@ -349,6 +381,30 @@ fn profile(workspace: &Path, runtimes: &[PathBuf], folders: &[(PathBuf, bool)]) 
             );
         }
     }
+    // Everything inside a writable root is the teammate's to change, but not
+    // the root's own entry, nor that of any folder above it a writable grant
+    // holds: an emptied workspace removed and a link made in its place would
+    // move the next session's whole wall to wherever the link points, since
+    // every tool opens the workspace again by its path. `file-write-unlink`
+    // covers rmdir and renaming the folder away, `file-write-create` making
+    // anything at its name. Seatbelt takes the last rule that matches, so
+    // these come after the grants.
+    let mut fixed = std::collections::BTreeSet::new();
+    for root in folders
+        .iter()
+        .filter(|(_, writable)| *writable)
+        .map(|(path, _)| path.as_path())
+        .chain([workspace])
+    {
+        fixed.extend(root.ancestors());
+    }
+    for path in fixed {
+        let _ = writeln!(
+            policy,
+            "(deny file-write-unlink file-write-create (literal \"{}\"))",
+            quote(path)
+        );
+    }
     policy
 }
 
@@ -358,11 +414,31 @@ mod tests {
     use std::os::unix::fs::{PermissionsExt, symlink};
 
     async fn output(workspace: &Path, script: &str) -> std::process::Output {
-        command(script, workspace, &[])
-            .unwrap()
-            .output()
-            .await
-            .unwrap()
+        command(
+            script,
+            workspace,
+            &[],
+            &[],
+            &crate::shell::RunEnv::default(),
+        )
+        .unwrap()
+        .output()
+        .await
+        .unwrap()
+    }
+
+    #[test]
+    fn verified_sandbox_availability_is_cached() {
+        available().unwrap();
+        let after_first = PROBE_CALLS.with(std::cell::Cell::get);
+        for _ in 0..4 {
+            available().unwrap();
+        }
+        assert_eq!(
+            PROBE_CALLS.with(std::cell::Cell::get),
+            after_first,
+            "verified sandbox availability must not re-run sandbox-exec"
+        );
     }
 
     #[test]
@@ -604,6 +680,15 @@ mod tests {
         );
         assert!(!policy.contains("file-write* file-map-executable (subpath \"/granted/read\")"));
         assert!(policy.contains("(allow file-read-metadata (literal \"/granted\"))"));
+        for fixed in ["/work", "/granted/write \\\"quoted\\\"", "/granted", "/"] {
+            assert!(
+                policy.contains(&format!(
+                    "(deny file-write-unlink file-write-create (literal \"{fixed}\"))"
+                )),
+                "{fixed}: {policy}"
+            );
+        }
+        assert!(!policy.contains("file-write-create (literal \"/granted/read\")"));
     }
 
     /// Through the real launcher: a read-only folder is read and not
@@ -626,11 +711,17 @@ mod tests {
             let folders = folders.clone();
             let work = work.clone();
             async move {
-                command(&script, &work, &folders)
-                    .unwrap()
-                    .output()
-                    .await
-                    .unwrap()
+                command(
+                    &script,
+                    &work,
+                    &folders,
+                    &[],
+                    &crate::shell::RunEnv::default(),
+                )
+                .unwrap()
+                .output()
+                .await
+                .unwrap()
             }
         };
         let read = run(format!("cat '{}'", read_only.join("notes.txt").display())).await;
@@ -657,6 +748,89 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(read_only.join("notes.txt")).unwrap(),
             "granted"
+        );
+    }
+
+    /// A teammate may change everything inside its workspace and its
+    /// writable folders, but not the folders themselves or any folder above
+    /// them: an emptied workspace removed and a link put in its place would
+    /// move the next session's wall to wherever the link points.
+    #[tokio::test]
+    async fn writable_roots_cannot_be_removed_renamed_or_replaced() {
+        let root = tempfile::tempdir().unwrap();
+        let root = root.path().canonicalize().unwrap();
+        let [work, granted, outside] = ["work", "granted", "outside"].map(|name| root.join(name));
+        let holder = root.join("holder");
+        let nested = holder.join("mid/work");
+        for directory in [&work, &granted, &outside, &nested] {
+            std::fs::create_dir_all(directory).unwrap();
+        }
+        std::fs::write(outside.join("secret.txt"), "host-canary").unwrap();
+        let run = |workspace: PathBuf, folders: Vec<(PathBuf, bool)>, script: String| async move {
+            command(
+                &script,
+                &workspace,
+                &folders,
+                &[],
+                &crate::shell::RunEnv::default(),
+            )
+            .unwrap()
+            .output()
+            .await
+            .unwrap()
+        };
+        let quoted = |path: &Path| format!("'{}'", path.display());
+        // Each of these removes, renames or replaces a writable root, with
+        // the root first emptied (of what setup made in the workspace) so
+        // only the rule on the root itself can stop it.
+        for target in [&work, &granted] {
+            let (o, t) = (quoted(&outside), quoted(target));
+            for script in [
+                format!("cd / && /bin/rm -r {t}/.hotline-home 2>/dev/null; /bin/rmdir {t}"),
+                format!(
+                    "cd / && /bin/rm -r {t}/.hotline-home 2>/dev/null; /bin/rmdir {t} && /bin/ln -s {o} {t}"
+                ),
+                format!("cd / && /bin/mv {t} {t}.moved"),
+            ] {
+                let result = run(work.clone(), vec![(granted.clone(), true)], script.clone()).await;
+                assert!(!result.status.success(), "{script}: {result:?}");
+                assert!(
+                    std::fs::symlink_metadata(target).unwrap().is_dir(),
+                    "{script} replaced {}",
+                    target.display()
+                );
+            }
+        }
+        // A folder above the workspace, inside a writable folder, stays too.
+        let moved = run(
+            nested.clone(),
+            vec![(holder.clone(), true)],
+            format!(
+                "cd / && /bin/mv {} {}",
+                quoted(&holder.join("mid")),
+                quoted(&holder.join("moved"))
+            ),
+        )
+        .await;
+        assert!(!moved.status.success(), "{moved:?}");
+        assert!(std::fs::symlink_metadata(&nested).unwrap().is_dir());
+        // Everything inside each root is still the teammate's to change.
+        for (workspace, folder, inside) in [
+            (work.clone(), granted.clone(), work.clone()),
+            (work.clone(), granted.clone(), granted.clone()),
+            (nested.clone(), holder.clone(), holder.clone()),
+        ] {
+            let i = quoted(&inside);
+            let script = format!(
+                "echo x > {i}/made && /bin/mv {i}/made {i}/renamed && /bin/mkdir {i}/dir && /bin/mv {i}/dir {i}/moved && /bin/ln -s {o} {i}/link && /bin/rm {i}/link {i}/renamed && /bin/rmdir {i}/moved",
+                o = quoted(&outside)
+            );
+            let result = run(workspace, vec![(folder, true)], script.clone()).await;
+            assert!(result.status.success(), "{script}: {result:?}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(outside.join("secret.txt")).unwrap(),
+            "host-canary"
         );
     }
 

@@ -8,7 +8,7 @@ and their ledger.
 
 ## What a call keeps
 
-A call is a thread. Live voice handles conversation and lookups; `work_on_it`
+A call is a thread. Live voice handles conversation and lookups; `tell_teammate`
 starts or steers one clone using the teammate's own model, driver and grants.
 Turn by turn feeds that same thread directly. Neither interrupts the home chat.
 Results posted or sent from the thread reach chat; merely writing a file does
@@ -55,6 +55,26 @@ Each clip carries its own type: `audio/wav` where the provider can make one,
 A speech error carries the provider and an HTTP status and never a response
 body, because a provider's error text can echo what was said.
 
+A Turn by turn call tells hearing that failed from speaking that failed
+(`Calls::run`). When the person was not heard and answered (transcribing a
+clip or live audio failed, or the call assistant did) the call says the
+bundled "Sorry, say that again." When the voice refuses (the speech provider, and
+then its fallback, would not say a sentence of an answer, a delivery, a
+notice or the call assistant's reply) the person was heard and answered, so
+nothing asks them to repeat it: the answer's words are already on screen
+and kept on the call. The first refusal of a call adds one line that names
+the provider and what its refusal means (`SpeechError::unspoken`): HTTP 402
+is out of credit, 401 and 403 a key or sign-in not accepted, 429 rate
+limited, any other status by its number. For example *OpenRouter refused to
+speak (out of credit). The answer is in the transcript.*, played as the
+bundled "I can't speak right now. My answer is on screen." Later refusals
+are only shown. Three hearing failures in a row end the call with the
+bundled "Voice keeps failing. Please continue by text."; three refusals in
+a row end it the same way, with a line that says which provider refused and
+why. Any step that works clears the hearing failures, but only speech
+that worked clears the refusals, since a call to a teammate hears without
+speaking. Each failed step logs `[voice] call <id>: <step> failed: <error>`.
+
 ## Device text on a Mac
 
 The macOS desktop shell can hear an utterance on the machine itself, the
@@ -79,13 +99,39 @@ the only network use; recognition is not.
 
 Each start is a fresh utterance from the default input device through
 `AVAudioEngine`, with voice processing on where the device allows it and
-other audio ducked as little as it permits. Every text event is the whole
-utterance so far. Level events are the dBFS of each microphone buffer.
+other audio ducked as little as it permits. Voice processing gives the tap
+the processed voice in its first channel and then one reference channel per
+output channel, carrying what the Mac is playing, in a discrete layout no
+converter maps to mono by itself: a Bluetooth headset playing stereo (the
+call window's audio) gives three. The analyzer takes the first channel;
+without that it was fed silence while the meter moved, and the call ended
+"no words". Level events are the dBFS of that first channel alone, so the
+meter never moves with the teammate's reply in the reference channels, and
+say whether voice processing is on (`processed`).
+`crates/hotline-app/macos/speech/check/run` feeds a `say` sentence through
+the sink at one, two and three channels and fails unless each is heard, and
+fails if a buffer with silence first and sound in the others meters as
+anything but silence. Each utterance logs `[hotline-speech] listening` with
+the microphone's and the analyzer's formats, and one line when it ends with
+the buffers sent, how many were silent and how many results came back (`log
+stream --predicate 'eventMessage CONTAINS "[hotline-speech]"'`). Every text
+event is the whole utterance so far.
+With no microphone connected (a Mac Studio whose headset is away) the input
+node still reports two channels at 44.1 kHz, and a tap on it raised an
+exception that ended the app ("format mismatch"). A start now asks Core
+Audio first whether the default input device records anything and, when it
+does not, fails with the window's own "No microphone found" sentence, which
+the call and dictation say as it is; voice processing is not set up and the
+engine is not warmed until a microphone is there, so the headset connected
+later still gets echo cancellation. The check starts a session when no
+microphone is connected, and fails unless it refuses with those words.
 `speech_stop` closes the microphone and waits up to five seconds for the
 final text, failing rather than returning a partial. A changed input device
-ends the utterance with an error. Cancelling with an empty id cancels
-whatever is current, a model download included, and a reload of the window
-does that too.
+ends the utterance with an error, "The microphone changed", and a device
+gone with none in its place says "Hotline can't hear the microphone any
+more", as the window does for its own capture; neither restarts the engine.
+Cancelling with an empty id cancels whatever is current, a model download
+included, and a reload of the window does that too.
 
 A Speech Recognition grant that no longer matches the app's signature (a
 self-signed build with the same bundle id was run) leaves the engine
@@ -113,12 +159,40 @@ is hung up with a message to update it. A Turn by turn call does not listen
 while a reply plays: recognition (or, on an audio call, the turn detector) is
 let go when playback starts and taken up again when it ends, so the desk's
 own reply, loud in the microphone, can never be taken for the person and cut
-it off. A tap on the call (Cut in) interrupts it. Hold and hang-up cancel
+it off. A tap on the call (Cut in) interrupts it. With Settings › Voice ›
+Calls › Interrupt by speaking on (this computer's choice, on unless the
+person switched it off, which is kept as off, and offered only where this
+Mac's analyzer hears calls), a session listens over
+the reply on the echo-cancelled channel: a voice pauses the reply, words the
+reply did not say within three seconds interrupt it as a tap would, and the
+same words become the person's next turn; otherwise it resumes where it
+paused, turned down until the recognizer's words could have come (1.5 s
+after the voice ended), then at full volume ([design/voice-interrupt.md](design/voice-interrupt.md)). Its decisions
+are `[voice] … interrupt by speaking` lines in the app's log, written by the
+window through the shell's `voice_note`, never with the words. Hold and hang-up cancel
 recognition too. A live model hears all the time, so talking over it
 interrupts, with its own echo handling. A `thinking` that says `listening`
 is listened through: the call's phase is `listening` while the teammate
-works. Turn by turn receives one soft waiting clip from the core if its own
-speech has not begun after 1.8 seconds; there is no local repeating chime.
+works. It is also what the desk says once a teammate's reply has nothing
+more in flight though the reply or its turn is still open, so the call
+listens as soon as the reply's sound has played, not when the reply closes;
+it closes the reply's line in the window, which otherwise waits for its
+final clip. A `speaking` that follows such a `thinking` keeps the
+microphone open until sound arrives, and what arrives while the person
+talks waits for them, as below. The microphone is taken up again the same
+way at the end of any reply: the turn detector starts afresh with no audio
+from the playback, behind the webview's echo cancellation. A turn ends after a pause of 1.2 seconds (`SILENCE_MS`, every pause
+kept in `ui/src/voice/turn.ts`). On a text call whose recognizer listens in
+English, a draft that is plainly finished ends it after 0.55 seconds
+(`FAST_SILENCE_MS`, `silenceAfter`): it ends in `.`, `?` or `!`, or it is at
+most four words that do not end on a word leading into more ("and", "the",
+"can you"), and a single word only when it is a whole answer ("thanks",
+"nope", "done"; never an opener such as "okay", "yeah", "what", "so" or
+"well"). Any other language, and an audio call with no words to judge
+(`AUDIO_SILENCE_MS`), keeps the 1.2 seconds. Turn by turn stays silent on
+ordinary turns and receives one soft presence clip from the core only if no
+speech has begun after 8 seconds of unexplained silence; there is no local
+repeating chime or canned progress filler.
 What the desk begins to say while the person is
 talking does not play over them: it waits until their turn ends, and goes if
 they said something (the desk stops it on taking their words) or plays if it
@@ -130,7 +204,7 @@ once the meter has heard a voice, less any words recognized more than half
 a second before that onset, which were the room's. When the detector ends
 the turn, the window stops the session for its complete final text and
 sends it once with `voice.text` under the next sequence number; an empty
-final sends nothing. Settings › Providers › Calls offers it as On this Mac
+final sends nothing. Settings › Voice › Calls offers it as On this Mac
 under Transcription while this Mac can hear.
 
 ## Three ways to talk
@@ -271,15 +345,29 @@ arm64) with nothing installed beside it. It adds about 18 MB to a stripped binar
 on a Mac and 26 to 30 MB on Linux. The one library runs all three kinds of
 model the desk offers, so no platform needs another library or feature for
 any of them. The models are sherpa-onnx's own exports, quantized to eight
-bits, from its `asr-models` release, in the order automatic hearing takes
-the first one installed:
+bits, in the order automatic hearing takes the first one installed:
 
-| Model | Tag | id | Hears | Download | On disk | Licence |
-| -- | -- | -- | -- | -- | -- | -- |
-| Parakeet | 25 languages | `parakeet-tdt-0.6b-v3` | 25 European languages | 487 MB | 670 MB | CC BY 4.0 |
-| Whisper | 99 languages | `whisper-large-v3-turbo` | 99 languages | 564 MB | 1,037 MB | MIT |
-| Parakeet English | fast | `parakeet-tdt-110m-en` | English | 108 MB | 136 MB | CC BY 4.0 |
-| Moonshine | English only | `moonshine-base-en` | English | 251 MB | 287 MB | MIT |
+| Model | Tag | id | Hears | Download and on disk | Licence |
+| -- | -- | -- | -- | -- | -- |
+| Parakeet | 25 languages | `parakeet-tdt-0.6b-v3` | 25 European languages | 670 MB | CC BY 4.0 |
+| Whisper | 99 languages | `whisper-large-v3-turbo` | 99 languages | 1,037 MB | MIT |
+| Parakeet English | fast | `parakeet-tdt-110m-en` | English | 136 MB | CC BY 4.0 |
+| Moonshine | English only | `moonshine-base-en` | English | 287 MB | MIT |
+
+Each is a few files on Hugging Face, fetched at one commit, never from a
+branch or a release whose files can be uploaded again under the same name.
+sherpa-onnx's `asr-models` release on GitHub has the same models as
+archives, a third smaller, but an archive there is replaced in place when
+sherpa-onnx exports a model again: on 2026-11-07 a re-export of Parakeet
+(to add a model card) replaced its archive with different bytes, and a desk
+pinned to the old ones could only refuse it. A commit cannot change, so a
+re-upload upstream neither breaks the download nor changes what is
+installed. Parakeet is pinned at sherpa-onnx's commit of 2025-08-16, the
+export the desk first shipped with; Whisper and Moonshine at sherpa-onnx's
+commits, the same bytes as their archives; Parakeet English, whose
+repository at sherpa-onnx is empty, at a mirror whose files are byte for
+byte those of sherpa-onnx's archive, which the hashes, not the host,
+vouch for.
 
 Parakeet and Parakeet English are NVIDIA's Parakeet TDT transducers;
 Whisper is OpenAI's large-v3-turbo; Moonshine is Useful Sensors' first
@@ -311,14 +399,13 @@ as Parakeet, in a quarter of the time, so for English it is the one to
 install.
 
 Nothing is installed until the owner asks. `voice.model_install` downloads
-the model's one archive into `<data dir>/speech-models/<id>.download`,
-hashing it as it arrives; an archive that is not the size and SHA-256
-pinned in `local/install.rs` is deleted before any of it is read. From a
-verified archive only the model's own files are taken, by name, whatever
-path the archive gives them; links and every other entry are skipped. A
-transducer's are `encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx`
-and `tokens.txt`; Whisper's are its encoder, decoder and tokens, which the
-archive names with a `turbo-` in front and the desk keeps under the plain
+the model's files one by one, hashing each as it arrives; a file that is not
+the size and SHA-256 pinned in `local/install.rs` throws the whole model
+away. Each is kept under the desk's own name for it, one of its engine's
+files, never a name the download chooses. A transducer's are
+`encoder.int8.onnx`, `decoder.int8.onnx`, `joiner.int8.onnx` and
+`tokens.txt`; Whisper's are its encoder, decoder and tokens, which its
+repository names with a `turbo-` in front and the desk keeps under the plain
 names; Moonshine's are `preprocess.onnx`, `encode.int8.onnx`,
 `uncached_decode.int8.onnx`, `cached_decode.int8.onnx` and `tokens.txt`.
 They go into `<id>.unpacking/` beside a `model.json` recording the kind of
@@ -347,7 +434,13 @@ transducer, a transducer set up for hotwords without its vocabulary file,
 and a hotword line in the engine's own syntax.
 
 One model is in memory at a time. It is let go after five minutes unused,
-and decoding takes up to four threads and one utterance at a time. Whisper
+but never while a call hearing with it is open, so a teammate working for
+longer than that does not cost the person's next words a reload. A
+turn-by-turn call starts loading its model as it starts, hearing nothing,
+writing nothing and charging nothing, because a load (with the first run's
+file check) can take two seconds or more and would otherwise sit inside the
+first utterance; an utterance that arrives during that load waits for it
+rather than loading again. Decoding takes up to four threads and one utterance at a time. Whisper
 keeps only the first thirty seconds of a clip, and Moonshine repeats itself
 on a long one, so either hears a clip longer than 28 seconds in pieces, cut
 at the quietest tenth of a second in each piece's last eight seconds, and
@@ -378,7 +471,7 @@ Beam search is what can be biased, so a transducer always decodes with it
 (four paths): about a tenth slower than greedy decoding (Parakeet English's
 real-time factor 0.015 becomes 0.017), whatever the number of words. The
 engine's hotword encoder splits a word into pieces from a scored vocabulary,
-which the archives do not carry; the desk writes one beside the model
+which the models do not carry; the desk writes one beside the model
 (`bpe.vocab`) each time it loads it, from the verified `tokens.txt`, scoring
 every piece at about one so a word becomes the fewest pieces, as the model's
 own BPE mostly spells it. Scoring by merge order instead splits words into
@@ -386,28 +479,34 @@ small pieces the model never emits, and Parakeet heard "Parakeek".
 
 ### In Settings
 
-In the window the models are rows in Settings › Providers › Calls, in the
-Models on the desk fold under Transcription (`ui/src/components/DeskModels.tsx`),
-shown while calls are Turn by turn, which is what uses them. Folded, it
-names the installed models, or reads "Download one, free" with Set up. A
-row is the model's name with its tag after a dot
-(Parakeet English · fast), from the catalogue, and its Download button names
-the size; while it downloads the row shows how much has arrived over a bar
-and offers Cancel, and once installed it shows its size on the desk and
-offers Remove. While Parakeet English is the only model installed and the
-window's language is not English, its row adds one line, Parakeet hears
-more languages; in English it says nothing, since there Parakeet English
-hears as well. The window asks `voice.models` every half second while
-anything is downloading or unpacking, and asks for the options again when
-what is installed changes, so the Transcribes with picker gains or loses On
+In the window the models are on Voice models, a page under Settings ›
+Voice (`ui/src/components/DeskModels.tsx`), opened from one row beneath the
+Calls group that sums what is installed ("2 installed · 736 MB", or None
+installed). The page opens with the space the installed models take, then
+two groups. Installed lists each model with a tag saying what it does,
+Transcription or Speech, then its size, its catalogue line, Used for calls
+while Turn by turn's Transcription or Speech runs on it, and Credits (the
+model's credit with a link to its licence) and Remove. Recommended lists
+what Hotline offers that is not installed, each with its tag and catalogue
+line, and a Download button that names the size; while one downloads the
+row shows how much has arrived over a bar and offers Cancel. The wire does
+not say whether a model hears or speaks, so the window tags as Speech any
+desk model Speech lists, and the desk's voice by its id before it is
+installed. While Parakeet English is the only model installed and the
+window's language is not English, its line adds Parakeet hears more
+languages; in English it says nothing, since there Parakeet English hears
+as well. The window asks `voice.models` every half second while anything
+is downloading or unpacking, and asks for the options again when what is
+installed changes, so the Transcription and Speech pickers gain or lose On
 the desk. A failed download's sentence takes the row's second line until
-the next try. Credits opens each model's credit with a link to its licence.
+the next try.
 
-Once a model is installed, Words to listen for is a fold under the models:
-closed it shows the words, open it is one field of words separated by
-commas, and Save writes them to `voice.listenFor`, keeping the rest of the
-voice setting. Its hint says Parakeet listens for them and for teammates'
-names, which are never typed.
+Once a model that hears is installed, Words to listen for is the last row
+of Settings › Voice › Calls while calls are Turn by turn: closed it shows
+the words, open it is one field of words separated by commas, and Save
+writes them to `voice.listenFor`, keeping the rest of the voice setting.
+Its hint says Parakeet listens for them and for teammates' names, which
+are never typed.
 
 ### The adapter
 
@@ -415,8 +514,8 @@ The adapter is provider `local`, named On the desk, and hears `audio/wav`
 (mono PCM16 at any rate, which the engine resamples), `audio/mp4` (AAC,
 decoded with symphonia) and live PCM, which it gathers until the turn ends,
 so a phone that streams its microphone keeps streaming it. It takes at most a
-minute at a time and never speaks. Its price is zero, so a zero Voice
-budget never stops it.
+minute at a time and never speaks; the desk's voice (below) is the same
+provider speaking. Its price is zero, so a zero Voice budget never stops it.
 
 `voice.transcribe` hears one clip outside any call, for dictation: with the
 model picked for hearing when that is one of the desk's, else the first
@@ -424,9 +523,65 @@ installed, listening for the same words as a call. It asks no budget and
 keeps nothing.
 
 `cargo run --release -p hotline-core --example local_speech_check -- <id>
-[clip.wav ...]` downloads a model from where the desk would, verifies,
-unpacks and loads it, and hears the fixtures and any clips given, printing
+[clip.wav ...]` downloads a model from where the desk would, verifies and
+loads it, and hears the fixtures and any clips given, printing
 each one's words, time and real-time factor.
+
+## Speaking on the desk
+
+The desk can speak itself too, with no provider and no network: Gradium's
+Phonon 31M English, run in the desk's process by Gradium's `ptts` crate
+(0.7.1, pure Rust on their `xn` runtime, CPU only) in
+`speech/local/voice.rs`. It makes 24 kHz mono in 80 ms frames. Only this
+model is offered: its weights, tokenizer and voices are Apache 2.0, and
+Phonon's 40M models, in English or other languages, are CC BY-NC 4.0.
+
+It downloads like a model that hears, as the row Phonon · voice in Models
+on the desk, as nine files: `config.json`,
+`tokenizer.json` and the eight-bit `model.q8.gguf` from
+`gradium/phonon-31m-en`, and six voices from `gradium/phonon-voices`, 66 MB
+in all. Each is pinned in `voice.rs` by size and SHA-256 at one commit of
+its repository, downloaded straight into `<id>.unpacking/` and hashed as it
+arrives; one file that is not the one pinned throws the whole model away.
+Its `model.json` names its kind `phonon`, and a model of that kind is never
+chosen to hear with.
+
+Once installed it is one more choice in the Speech picker, under On the
+desk: Phonon · Hadley, Delia, Pippa, Preston, Trevor or Edwin, neutral adult
+voices of Gradium's 25 English ones, two American women, a British woman,
+two American men and a British man, their median pitch from about 230 Hz
+down to about 105 Hz. Hadley is the one a pick without a voice gets.
+Automatic never picks it, as it never picks Ollama: installing is not
+choosing to be spoken to by it. It is free, and with it picked a call
+falls back to the first connected provider that speaks.
+
+A call that speaks with it loads it as it starts and keeps it while the
+call is open, in a slot of its own beside the hearing model's, and it is
+let go after five minutes unused, as a hearing model is. A sentence's audio
+goes out as it is made: a fifth of a second first, then half a second at a
+time, as xAI's voice streams. Hanging up or interrupting drops what the
+model is handing on, and it stops within a frame. Its arithmetic runs on
+four threads (xn's own pool, sized by the desk): on an M-series Mac four
+were twice as fast as one, and every core was slower than four. Each
+sentence ends with about half a second of the model's own silence.
+
+Measured on an M-series Mac, release build, through the adapter a call
+uses (`phonon_on_this_machine`, an ignored test in `voice/tests.rs`):
+
+| | Loads in | First clip | Whole | Audio | Cores busy | Memory held |
+| -- | -- | -- | -- | -- | -- | -- |
+| 6 words | 38 ms | 25 to 35 ms | 65 ms | 2.5 s | 4 | 125 MB loaded, about 360 MB once it has spoken |
+| 30 words | | 20 to 35 ms | 245 ms | 9.4 s | 4 | |
+
+The first load also hashes the 66 MB once. The full-precision weights
+(`model.safetensors`, 103 MB) load in 134 ms against 15 ms and speak a
+third slower, with the same length, loudness and silences, so the desk
+takes the eight-bit ones.
+
+Phonon is not built on aarch64 Linux: xn-gemm 0.20's half-precision
+kernels are assembly that needs the FP16 extension, which that target's
+baseline does not promise, so `ptts` is a dependency everywhere else and
+the voice is not offered there.
 
 ## Providers
 
@@ -477,7 +632,7 @@ when the completion frame omits text, without dispatching interim recognition.
 
 ### What the picker offers
 
-Settings › Providers › Calls lists, under Transcription and Speech, every
+Settings › Voice › Calls lists, under Transcription and Speech, every
 speech model the owner's connected
 providers offer, not just the defaults, after the desk's own installed models
 under On the desk. `capabilities.options` asks each
@@ -542,7 +697,8 @@ provider's does, and the fallback voice says the reply if there is one.
 { "stt": { "provider": "groq", "model": "whisper-large-v3-turbo" },
   "tts": { "provider": "openai", "model": "gpt-4o-mini-tts", "voice": "cedar" },
   "fallbackTts": { "provider": "google" },
-  "dispatcher": { "provider": "openai", "model": "gpt-5-mini" } }
+  "dispatcher": { "provider": "openai", "model": "gpt-5-mini" },
+  "acknowledge": true }
 ```
 
 Every key is optional and a value that cannot be read costs only itself. A
@@ -554,10 +710,12 @@ the same error. A `fallbackTts` that cannot be used is no fallback.
 When nothing can hear or speak, `resolve` returns a sentence for a person.
 
 `dispatcher` names the chat model that routes what was said on a call to the
-desk; Settings › Providers › Calls calls it the call assistant. On a call to
+desk; Settings › Voice › Calls calls it the call assistant. On a call to
 a teammate it only says again, to be heard, a reply the teammate wrote
 without a spoken version ([A reply written only to be
-read](#a-reply-written-only-to-be-read)). Without that setting the
+read](#a-reply-written-only-to-be-read)), and, with `acknowledge` on, writes
+the line the desk says while the teammate thinks ([Acknowledging while the
+teammate thinks](#acknowledging-while-the-teammate-thinks)). Without that setting the
 desk takes the best-suited quick chat model of the room's default provider: a
 middle-tier one (`flash`, `mini`, `small`, `fast`) first, because the lightest
 tier (`flash-lite`, `nano`, `luna`, `haiku`, `instant`) is too thin to hold a
@@ -578,14 +736,69 @@ while a desk text call also needs the dispatcher.
 
 ## One brain, two outputs
 
-A Turn by turn call feeds utterances to the teammate's call thread. A live voice
-answers conversation and read-only lookups itself, and uses `work_on_it` for
-writes, changes and commands. Work runs on one clone on the call thread,
-using the teammate's model, harness and grants. Further instructions steer
-that clone; stop cancels it. The full call is available as its brief. Neither
-path interrupts the home session. Both sides' speech and all tool calls are
-kept on the call thread; files and full drafts are explicitly posted to chat.
-See [voice-calls.md](voice-calls.md) and ADR 0008.
+A Turn by turn call feeds utterances to the teammate's call thread. A live call
+is a layer on the teammate's main conversation (ADR 0008, amended 2026-12-07).
+The live voice reads that conversation as it goes: the current chapter's newest
+20 messages, each teammate turn with the titles of the tools it used, file
+names and where a posted line came from, and the chapter's handoff note,
+rebuilt whenever the tape changes. It answers conversation and read-only
+lookups itself and uses `tell_teammate` for writes, changes, commands and
+anything slow. That puts the person's words into the main conversation as
+their line said on the call, steered or queued as a typed line is; the front
+is told whether the work started or the conversation was busy. A separate
+piece goes to `start_helper`, a work thread of the teammate's that outlives
+the hang-up and posts its result to the chat once: said on the call while the
+person is on it, pushed after. `stop` ends one helper, the main turn or all,
+only when the person's fresh words ask
+to stop (stop, cancel, never mind, drop it, forget it, scrap that), on every
+front; "all" and an id (whole, or at least eight characters that fit one)
+reach only the main turn and the helpers a call started, never a thread
+opened at the desk or a colleague's handoff. `check_work` reads what runs now, which the
+front's context also carries. Work starts only on the person's fresh words:
+`tell_teammate` and `start_helper` (and a GPT-Live delegation naming either,
+or naming no tool) are refused in words the voice can say unless the person's words are fresh:
+of their latest turn (a turn with no words, unless a dictation is open, asked
+for nothing), heard at most two minutes ago, and not used up by a card that
+took them as its answer or by a line given to the voice to say (a result, a
+card, a notice, the desk's own lines such as "We're back on the same
+call."). A line given while the reply to those words is under way uses them
+up when that reply ends, and never more than 15 s past the later of the line
+and the words; one given at any other time uses them up at once. The rule is
+written once, in `front.rs` (`Words`), and in full in
+[security.md](security.md). A hand-off does not use the
+words up, so one request can start two pieces of work; a refused one writes
+nothing and resets none of the runaway brakes. The turn's reply is said on the call once, when
+the turn ends or waits on its helpers, and its written result stays whole in
+the chat. Hang-up ends the audio and the front; the work and its helpers run
+on and report in the chat. Both sides' speech and the front's own tool calls
+are kept on the call thread. See [voice-calls.md](voice-calls.md).
+
+The front's tools are defined and routed once, in `front.rs`, for every live
+model and the local front. An adapter translates them to its wire and nothing
+more: the contract it must keep (declare tools, deliver a call, take a result,
+take a mid-session context update, take a say-this line, report the caller's
+speech) is written in `realtime.rs`. `realtime/socket/tests/contract.rs`
+pins it in one table, a row per adapter (Grok, OpenAI, GPT-Live, Gemini
+Live), and
+`tests/call_threads/call_layer.rs` runs one scripted call against a fake
+adapter that keeps only that contract, with tools and delegating. GPT-Live
+has no tools and is given the session its own client (Codex) gives it: its
+instructions tell it, in Codex's backend words and order, to delegate
+everything but clearly self-contained small talk, in plain words, and never
+to claim a result that did not come back; the main chat and the call so far
+go as the session's `initial_items` (person `user`, teammate `assistant`),
+not in the instructions, and the rest of the context sits in a
+`<startup_context>` fence after the rules. Mid-call it is sent only what it
+cannot otherwise have (the chat gaining a message, what runs, what the call
+posted), never the call's own turns. Its adapter reports each delegation's
+text and the core routes it: plain words are `tell_teammate`, since the main
+conversation holds every tool and answers a lookup as it does work, except a
+stop on the person's own stop words (`stop`) and a question about what runs
+while something runs (`check_work`); a JSON object naming a tool the front
+holds is still that tool's call, a read tool running on the desk through the
+same desk-side tools as Grok's call to it (time limit, size cap, lease). A
+result goes back on its delegation as speakable context, unprefixed, as
+Codex sends one on this protocol.
 
 Each voice turn carries the spoken contract and the call's state: caller-turn
 count, last pointer turn, and three recent generated spoken lines. Conversation
@@ -664,38 +877,105 @@ version of its own, opening with a continuation ("Also", "Additionally",
 for word, writes one `[voice]` line to the log (`spoken::lazy`). It is a
 diagnostic: nothing shown or said changes.
 
-On a Turn by turn call, the teammate's own first sentence is said as it streams,
-including prose before a tool. The prompt asks for that sentence before tools,
-with no stock filler. If no speech has begun after 1.8 seconds, the core sends
-one soft sound on the normal clip wire, on desk and phone. The reply stays
-interruptible, and the written answer stays intact. Each message said is one
-reply id, growing sentence by sentence, with clips under that id.
+On a Turn by turn call, the teammate's own opening is said as it streams,
+including prose before a tool. Its first piece is always cut at the first
+clause break (`, `, `; `, `: `, ` — `, ` - `) past six words and 32
+characters (`spoken::take_opening_clause`), so speech starts before a long
+first sentence ends; every later piece is a whole sentence. The prompt asks
+for that sentence before tools with a coarse size (*a moment*, *a couple of
+minutes*, or *a while*) for multi-step work, with no stock filler. Ordinary
+turns stay silent while waiting; only if no speech has begun after 8 seconds
+of unexplained silence does the core send one warm presence sound on the
+normal clip wire, on desk and phone; with Acknowledge while the teammate
+thinks on, a teammate visibly working gets one line on what it is doing in
+its place ([Acknowledging while the teammate
+thinks](#acknowledging-while-the-teammate-thinks)). Once per turn, when 90 seconds pass with
+nothing said since the teammate last spoke (or since that sound, on a turn
+that went straight to its tools), the core leaves the turn one overrun note
+(`spoken::OVERRUN_NUDGE`, `Driver::note`) asking for one sentence of real
+progress. It is a note, not a steered line: Hotline Agent reads it after the
+results of its next tool round, and a wait, a model request in flight or a
+tool call queued behind it goes on; an ACP agent gets it through its steering
+extension, which takes it at its next step, and one it refuses is dropped.
+Hold, a cut-in and the turn ending each leave no note. It never repeats.
+The reply stays interruptible, and the written answer stays intact. Each message
+said is one reply id, growing piece by piece, with clips under that id.
 
 
 The call is `thinking` from an utterance until the teammate's session has
 finished that turn, or left it open only for subagents (`Calls::turn_ended`),
-apart from while it speaks; then it listens. Once the desk has handed the
+apart from while it speaks; then it listens. It speaks only while the
+teammate's words are being synthesised and sent: once every sentence a reply
+has so far is sent and no more has come, the call rests again
+(`Calls::paused`), though the reply is still being written (its written
+half) or the turn is still open (a last tool call, its own bookkeeping), so
+the window listens as soon as the answer has played. More of the answer
+that comes later (the rest of a reply with no spoken version, the pointer
+to the chat said once the reply is whole) makes the call speak again: it
+plays while the person is silent, and while they talk it waits for them and
+goes if they said something, since their words stop the reply. A desk call's
+reply keeps the call speaking to its end. Once the desk has handed the
 person's words to the session, that `thinking` says `listening: true`
 (`Call::listening_while_thinking`): the turn is still working, and the call
 takes what the person says, so a client keeps its microphone open while the
 teammate works and nothing is playing, and the person never has to tap to cut
 in. What they say is an utterance like any other: it stops what the call is
-saying and steers into the open turn. While the desk is still taking their
-last words (transcribing them, starting the session), `thinking` has the
-floor and says no such thing, and a desk call never does. A desk that does
-this says `voiceListenWhileThinking` among its capabilities. When the person
-speaks again before a turn ends, the call waits for the turn that has their
-latest words.
+saying, and its words are a turn of their own in the teammate's session,
+queued behind the open turn and never steered into it (`say_in_side`), as
+speech waits its turn in the main conversation. While the desk is still
+taking their last words (transcribing them, starting the session),
+`thinking` has the floor and says no such thing, and a desk call never does.
+A desk that does this says `voiceListenWhileThinking` among its
+capabilities.
+
+When the person speaks again before a turn ends, whether the teammate is
+still working or has spoken its answer and only not closed its turn yet (a
+written half, a last tool call, its own bookkeeping), the call waits for the
+turn that has their latest words (`Call::wait_for_turn`): the earlier turn's
+end, even one that reaches the call only after the new words do, does not
+end that wait, so the 8 second presence sound, the line on the work and the
+overrun note go on covering the new turn, and with Acknowledge while the
+teammate thinks on the new words are acknowledged
+([below](#acknowledging-while-the-teammate-thinks)). If the turn with the
+person's latest words ends with nothing of the teammate's said for them, as
+a failed or silent turn does, or the person's Stop in the thread drops them
+unrun, the call says "No answer came back. Check the chat."
+(`NOTHING_SAID`) rather than only going back to listening, and logs
+`[voice] call <id>: turn <seq> ended with nothing said for it`.
 A reply the turn never finished is said as far as it got. While it thinks it
 sends `thinking`
 again every 15 seconds, so a phone, which gives up on a desk it has not heard
 from in 45, does not take a long piece of work for a desk that went quiet.
 
+Every utterance heard leaves one line in the log saying where it went:
+
+```
+[voice] call <id>: utterance <seq>: a new turn for the teammate
+[voice] call <id>: utterance <seq>: waits behind the teammate's turn in flight, as its next turn
+[voice] call <id>: utterance <seq>: joined the teammate's running turn
+[voice] call <id>: utterance <seq>: for the call assistant to answer
+[voice] call <id>: utterance <seq>: the answer to the card the call said
+[voice] call <id>: utterance <seq>: goodbye: the call ends
+[voice] call <id>: utterance <seq>: dropped: <why>
+[voice] call <id>: utterance <seq>: not handed to the teammate: <error>
+```
+
+A drop says why: the person spoke over the call, held it or spoke again
+first (their newer words are answered instead), no words were heard in it,
+its audio stopped before its last piece came, or the call ended. Words that
+could not be handed over or heard are also a failed step, which says "Sorry,
+say that again." on the call.
+
 Speaking over the teammate (`voice.interrupt`) stops what it is saying at once
 and gives the person the floor: the call listens even though the turn is still
-open, the rest of that reply is not said, and what the person says next goes
-into the open turn as a steer. The turn itself is never stopped by the call,
-and what the teammate says after it, such as its report, is said. A hold stops
+open, the rest of that reply is not said, and what the person says next waits
+behind the open turn as the next one. That turn is told what the person
+heard: the window reports the clip that was playing and how far into it, so
+the notice says what was heard in full, the sentence cut off with where
+(exact from a voice's word timings, which none gives yet, else an estimate
+from playback time at a word, said to be one), and what was not heard
+([design/voice-interrupt.md](design/voice-interrupt.md#how-the-teammate-learns-it-was-cut-off)). The turn itself is never stopped by the
+call, and what the teammate says after it, such as its report, is said. A hold stops
 a reply too, and a reply cut off by a hold, or that lands while the call is
 held, reaches the phone as a notification instead.
 
@@ -730,11 +1010,233 @@ The desk's own calls, which name no teammate, are not threads; they stay on the
 A teammate may have its own voice (`Persona.voice`: provider, model and
 voice), picked on its card from the voices of whatever calls speak with: the
 voice front when the desk runs one (`voice.status` reports it as `front`:
-`grok`, `openai` or `gpt-live`, its model, the desk's voice for it and all its
+`grok`, `openai`, `gpt-live` or `gemini`, its model, the desk's voice for it and all its
 voices), else Turn by turn's Speech model. A direct call to that teammate
 speaks in it while calls still run on that front, or that provider and model;
 otherwise, or if the provider refuses the voice, the call uses the desk's
 voice. Desk calls always use the desk's voice.
+
+### A local front on Turn by turn
+
+`"localFront": {"model": "gemma4:26b-mlx"}` in `settings.voice` puts a small
+local model in front of the teammate on a Turn by turn call to a teammate
+(`hotline-voice`'s `local_front.rs`). It is off unless set, has no switch in
+Settings, and is read when a call starts. The model runs on the Ollama server
+connected in Settings, or on `"url"` when given, and only on this machine: a
+server that is not plain HTTP to a loopback address leaves the call without
+it, and so does a model Ollama only relays to a cloud host (its `/api/show`
+names a `remote_host` or `remote_model`). Requests to it follow no redirect
+and use no proxy, either of which would carry the prompt elsewhere. Only the
+owner's clients write it, with `settings.update`; no teammate tool writes
+room settings. Live calls, desk calls and calls without the setting are
+unchanged.
+
+The person's finalized words go to the local model instead of the
+teammate's session, because the session takes seconds to its first words
+and the local model a fraction of one. It is the second driver of the
+front's seam (`front.rs`): it talks, it looks things up, and it hands work
+over with `tell_teammate`. Its tools are `tell_teammate`, `remain_silent` and four
+read-only lookups (`search_thread`, `list_chapters`, `list_schedules`,
+`list_teammates`) under the teammate's lease; anything else it asks for is
+refused by the desk, so it never writes, sends or changes a setting. Work
+reaches the teammate with the person's own words, never the model's account
+of them, once a turn (a second hand-off in the turn, after one the call
+accepted, queued or stopped, is answered "already handed over"; one the
+call refused may be asked again, and when the model then says nothing the
+call says "I couldn't start that. Ask me again in a moment."), and work
+stops only when those words ask for it (stop,
+cancel, never mind, drop it, forget it, scrap that): the model asking to
+stop on other words hands them over as work. Lookups get only the
+arguments they take (a search its query, the lists none). Lines said on the
+call that the front did not say reach it as a message of their own, marked
+as data, never inside the person's words. The teammate's result is said as
+the teammate wrote it, by the call's usual path; the local model is told it was said and never rewords
+it. Cards stay with the core, before the model sees the words. The
+acknowledgement and the call assistant's rewrite are not used on these
+turns: the local model's own first line is the acknowledgement.
+
+Its prompt (`front_prompt::local_instructions`, about 710 tokens with its
+tools) and tools are fixed for the call and read when the call starts,
+with the model kept loaded (`keep_alive`) and thinking off. The warm-up is
+sent twice, with placeholders that differ from their first token, and again
+after a history drop: Gemma 4's sliding-window layers cannot be cut back
+past about 1,024 tokens, so Ollama's MLX runner reuses a longer cached
+prompt only where two requests parted, and a single warm-up left the first
+turn reading the whole prompt again. Ollama keeps one
+`keep_alive` per model, set by the last request: two calls on one model
+share the pin, and the first to end lets it go to five minutes, with the
+call's own context size so that letting go does not reload the model. Each turn only
+appends to the message list, so Ollama's cache holds and a turn pays for its
+own words; past about 8,000 tokens of history the oldest half goes in one
+block. A turn's messages join the list only once the turn is over, and its
+tool calls run only after the model's reply has ended. A turn waits at
+most a second and a half for the warm-up (which gives up after 20 seconds);
+past that, and when the model is unreachable, or gives nothing before
+failing on a turn (no first line within 8 seconds), the words go to the
+teammate as on any Turn by turn call, and the next turn tries the front
+again. A line asked for after a hand-off that fails ends the turn quietly:
+the work is running. A lookup the model then says nothing about is asked
+once more for its words, so a question is not met with silence. Each turn logs `[voice] local front call=<id> seq=<n>
+route=… rounds=… tools=… prompt=…`, never the words: `prompt` is, per
+model reply, the prompt tokens Ollama read that its cache did not hold, how
+long that took, and how long loading the model took; `route` is `answer`, `lookup`,
+`handoff`, `silent`, `refused` (work refused and nothing said), `failed`,
+or `fallback` with `why=` when the teammate answered instead. Its times are
+on the turn's `[voice] marks` line ([Timing](#timing)).
+
+On a call whose turns the desk ends from the microphone, the local front
+starts each turn early (`local_front/speculate.rs`; `"speculate": false` in
+`localFront` turns it off). At the endpointer's provisional mark, once the
+desk's own model has drafted the words of the pause, the model is sent the
+committed list and the draft as one more user message, and its reply is read
+as a turn reads it: cut into units, the first made into sound when the
+call's voice costs nothing, all of it held. Until the commit nothing of it is
+said, shown, kept on the call or run: no line, no event a client renders
+but where the turn began, no state change, no tool, read-only lookups
+included, and the committed list is untouched, so a speculation thrown away
+leaves the next request byte for byte what it would have been. It is thrown
+away when the person carries on (the resumed mark), the call is held or
+ends, other input arrives, or a newer draft with other words replaces it;
+one runs at a time. At the commit, if the committed words are the draft's
+(case, spacing and punctuation aside) and the request it sent is the one the
+turn would send now, it is kept: its clip goes out at once, its units and
+any held tool call follow in order, and the committed words, not the draft,
+join the list. Otherwise it is dropped and the turn starts from the
+committed words. The marks line says `spec=hit`, `miss` or `cancelled`, and
+the model's and voice's marks may come before `commit`. Each speculation
+logs one `[voice] spec` line when it goes, never its words: what became of
+it and why, when it was sent after the provisional mark, its first token,
+unit and clip after that, and what Ollama says its reply cost. It spends
+nothing: the local front runs on this machine, and a paid voice is not asked
+for the held clip. A call that hears the client's words (`voice.partial`)
+does not speculate.
+
+The model is chosen by the scripted deck run as text through this prompt
+(`cargo test -p hotline-voice local_front::deck -- --ignored --nocapture`):
+it fails if it does not hand work over, stops work it was asked to change,
+or states results it never looked up.
+
+### Acknowledging while the teammate thinks
+
+A teammate's model can take ten seconds to write its first words, and Turn
+by turn is quiet meanwhile. With `acknowledge` on (Settings › Voice ›
+Calls, Acknowledge while the teammate thinks, shown for Turn by turn; on
+unless it is `false`, which the switch writes for off so a room that never
+set it gets it and an owner who switched it off keeps it off), the desk
+covers that wait with one short line in the
+teammate's own voice (`hotline-voice`'s `acknowledgement.rs`):
+
+- Once the person's words are in, the call assistant is asked for one line
+  in the teammate's first person naming what was asked
+  (`dispatcher::ACKNOWLEDGE`): at most eight words, the topic only, never a
+  claim that something is done, a promised result or an answer, no filler
+  opener or stock phrase, and nothing at all for small talk, a yes or no, a
+  correction, or anything a quick answer serves better; the prompt asks for
+  no text at all then and names no phrase for it, since a fast model said
+  "Empty reply" back when it did. A reply of more than one line or twelve
+  words is not said, and neither is a placeholder for no line, whatever its
+  brackets, quotes, case or punctuation ("(empty reply)", "Nothing.", "N/A",
+  "[silence]", "...": `acknowledgement::placeholder`).
+- It is asked for beside the hand-off, never before it: the person's turn
+  goes to the teammate at once, as with the setting off, because a hosted
+  fast model does not answer in the half second a hand-off could wait. The
+  line's words cannot be in the teammate's prompt, so the turn's prompt
+  carries a contract that says the desk will say a brief acknowledgement of
+  the request aloud for it, not to open with one of its own (no "let me
+  check", no restating the request) and never to refer to it, and to go
+  straight to the work or the answer, speaking next with progress or the
+  answer itself (`spoken::ACKNOWLEDGED_CONTRACT`). That contract replaces the
+  usual one's opening line before a tool; the rest is the same. If the desk
+  then says nothing, the teammate's first words are its work or its answer,
+  and the 8 second presence sound still covers the silence.
+- It is synthesized in the call's own voice, never the fallback voice, and
+  said only if the teammate has no piece of its own ready or being
+  synthesized, checked before its speech is asked for and again once its
+  sound is ready, and only if that sound is ready within 4 seconds of the
+  end of the person's speech (`ACK_CAP`, `silence` included): a late
+  acknowledgement is worse than none. It is one clip under a line of its
+  own, stopped by a cut-in, a hold or a hang-up like any clip, and it is
+  speech on the turn: the 8 second presence sound does not follow it and
+  the overrun note counts its 90 seconds from it.
+- Said, it is kept on the call's thread as the teammate's line and among
+  the recent speech every later turn's prompt carries, so the teammate's
+  later context shows it was said. The turn it opened is not interrupted to
+  be told.
+- It is not asked for on a live call, a call to the desk, or when the
+  teammate's first words came in under 3 seconds (`llm_spoken`) on the
+  call's last timed turn; nor without a call assistant, or when the Chat
+  budget has no room. Words that arrive while the teammate is still on an
+  earlier turn, even one that has spoken its answer, are always asked a line
+  however quick the teammate was: they wait behind that turn, and the line is
+  how the person hears they were taken. The teammate's turn is told of a
+  line only when one is asked for: a turn these rules skip, a desk with no
+  call assistant among them, keeps the usual contract and the teammate's
+  own opening line.
+- The call assistant's request reserves on Chat and the line's speech on
+  Voice, as a rewrite does; either refused, nothing is said for the turn and
+  the call goes on.
+- On a direct Turn by turn call with the setting on, every turn with no
+  line leaves `[voice] call <id>: no acknowledgement: <why>` in the log: the
+  teammate was quick last time, there was no call
+  assistant or Chat budget, the call assistant wrote no line (small talk, a
+  yes or no) or failed, its voice refused or failed, it was not ready in
+  time, the teammate spoke first, or the person spoke again, over it, or
+  held the call.
+
+The same setting covers a turn that then goes quiet while the teammate
+works (`hotline-voice`'s `progress.rs`). The teammate's session tells the
+call of each step as it writes it (`Calls::step`, from the turn's witness in
+`session/turns.rs`), by the group the call pane says the step by
+(`glance::step_said`'s `key`); the call keeps only the kind of work that
+group is (`progress::Activity`): searching the web, reading a web page,
+reading files, searching through files, editing files, running a command,
+working in the browser, using its computer, looking back through the
+conversation, or starting a helper. A connected service, thinking, asking,
+posting and every other group are no work to name. Nothing from a step's
+title or arguments is kept, so no tool name, path, address, command or id
+can reach the line.
+
+- Once a turn, when the teammate has said nothing of its own, the turn has
+  been quiet for 6 seconds since the end of the person's speech
+  (`QUIET_AFTER_SPEECH`, `silence` included) or, when an acknowledgement
+  was said, since its sound ended (`QUIET_AFTER_ACK`, its clip's length
+  read from the WAV), and a step is running or finished within the last 10
+  seconds (`STEP_FRESH`), the desk says one line on what the teammate is
+  doing now.
+- The call assistant words it (`dispatcher::PROGRESS`), handed the
+  person's words, the kind of work in plain words and what was said aloud
+  on the turn so far (the acknowledgement, or nothing): first person, at
+  most eight words, no result, nothing done, no time, no filler, no raw
+  name. Code checks the line too (`progress::checked`): one line of at most
+  ten words, no `/`, `_`, address, `file.ext`, flag or id; no claim of a
+  result or a time; no filler opener; never "still"; and, when nothing was
+  said before it, nothing that leans on an earlier line ("also", "again",
+  "as I said", "continuing", "keep"); after an acknowledgement, never the
+  acknowledgement again; never a placeholder for no line, as above. A line
+  that fails is not said.
+- Without a call assistant the desk says its own line for four kinds: "I'm
+  searching the web for that now.", "I'm reading that now." (files or a web
+  page), "I'm running that now." and "I'm working on that in the browser
+  now."; any other kind says nothing.
+- It is reserved on Chat and Voice like the acknowledgement, synthesized
+  in the call's own voice, and said only if its sound is ready within 4
+  seconds of being asked for (`PROGRESS_CAP`), the teammate still has no
+  words of its own, and the person has not spoken again, over it, held or
+  hung up. Said, it is the teammate's line on the call's thread and in what
+  later turns are told, and it is speech on the turn: no waiting tone
+  follows it and the overrun note counts from it. The teammate is not told
+  of it.
+- While it is being made the 8 second tone waits; if it is not said, the
+  tone plays as before. A turn with nothing to name gets the tone, and once
+  the tone has played no line follows it.
+- A turn with no line leaves `[voice] call <id>: no progress line: <why>`:
+  the teammate spoke before the quiet was long enough, showed no work to
+  name (so the tone played), the line failed its checks or was refused, was
+  late, or the teammate or the person spoke first.
+
+Off, the call assistant is never asked, no step is kept and a turn is what
+it was without the setting. Live calls and calls to the desk have neither
+line.
 
 ### A reply written only to be read
 
@@ -747,6 +1249,13 @@ untagged written result before the live model speaks it: a short line is used
 as written, a longer result is rewritten within six seconds, and failure uses
 the bounded opening. This rewrite spends the Chat budget and never changes
 what was already heard. The live provider's actual speech is the transcript.
+The rewrite is shown the last three lines the call said, so it does not open
+as they did: it goes straight to the finding, never opens with "I checked"
+or another account of what was done, and names the topic only as far as it
+takes to tell this result from others. A helper started from a call writes
+its own spoken result under the same rule (its brief, in
+`session/sides/helpers.rs`), since helpers finish beside each other and each
+writes blind to the others' results.
 
 ### How each reply was said
 
@@ -779,14 +1288,85 @@ late, and one that does not lands all three together.
 [voice] speak openai/gpt-4o-mini-tts: headers 180ms, first byte 412ms, done 655ms
 ```
 
-The desk times each accepted utterance to its first published clip, including
-the durable STT reservation. The line includes
-the call and sequence, not the words or audio; it measures desk publication,
-not transport or client playback latency:
+Each Turn by turn turn writes one line when the teammate's first clip of it
+goes out, with the call and sequence and never the words or audio:
 
 ```text
-[voice] utterance to first clip call=<call-id> seq=0: 1412ms
+[voice] turn call=<id> seq=3 silence=1200ms stt=2900ms dispatch=50ms llm_think=1000ms llm_spoken=10500ms first_unit=11000ms ack=- progress=- tts_done=2900ms desk_total=16900ms model=hotline/<provider>/<model> tts=ollama/phonon
 ```
+
+A call's first timed turn adds `session_ready=` after `desk_total`: see
+[The call's thread starts with the call](#the-calls-thread-starts-with-the-call).
+
+- `silence`: the pause the client waited for after the person stopped
+  speaking before it ended the turn (`silenceMs` on `voice.text`,
+  `voice.utterance` or the final `voice.audio` chunk). It happens before the
+  desk hears anything, so it is outside `desk_total`; `-` from a client that
+  does not report it.
+- `stt`: the desk taking the utterance to its words (`0` for device text).
+- `dispatch`: the words to the teammate's session being handed them; an
+  acknowledgement never adds to it.
+- `llm_think`, `llm_spoken`, `first_unit`: from that hand-off to the model's
+  first stream event, its first words, and the first piece ready to say.
+- `ack`: from the end of the person's speech (`silence` included when known)
+  to the sound of the desk's own acknowledgement being ready and sent; `-`
+  when none was said, and the log says why
+  ([Acknowledging while the teammate thinks](#acknowledging-while-the-teammate-thinks)).
+- `progress`: the same, for the desk's line on what a quiet teammate is
+  doing; `-` when none was said, and the log says why.
+- `tts_done`: the first piece's synthesis to its clip.
+- `desk_total`: the desk taking the utterance to the teammate's first clip.
+  Neither of the desk's own lines is that clip. What the person waited for the teammate's first word is `silence` plus
+  `desk_total`, plus transport.
+
+It measures desk publication, not transport or client playback latency.
+
+Beside it, one `[voice] marks` line per turn (`marks.rs`) times every stage
+from the person's last voiced frame, which is when their wait began:
+
+```text
+[voice] marks call=<id> seq=3 from=voice endpoint_prov=214ms commit=566ms stt_final=640ms first_token=812ms first_unit=1010ms tts_first=1046ms handed=1047ms pauses=566:finished
+```
+
+`from=voice` when the desk's endpointer heard the turn end
+([where a turn ends](voice-calls.md#where-a-turn-ends)), or when the client
+said how long it waited; `from=commit` when neither gives a clock zero.
+`first_token` and `first_unit` are the model's that answered: the local
+front's on a call that has one, else the teammate's. A turn that says
+nothing writes its line when it ends, without `handed`. `make voice-bench`
+reads these lines (`crates/hotline-cli/tests/voice_bench/README.md`).
+
+### The call's thread starts with the call
+
+A call to a teammate runs in its own call thread beside the main
+conversation, with an agent of its own. On Turn by turn, that agent is
+started the moment the call is placed (`Room::prepare_call`), while the
+person finds their first sentence: the process and its session (`session/new`
+or `session/load` on ACP), Hotline's tools served and the teammate's MCP
+servers handed over (Hotline Agent connects and lists them; an ACP child is
+named them and connects them itself), `AGENTS.md`, the computer's grant and
+the main conversation's tail read. Nothing is sent to the agent, so no model
+is asked anything and no tokens are spent. What a harness takes only with a
+prompt waits for the first line: an ACP child's briefing (the preamble) rides
+its first prompt, and the provider's first uncached request is still the
+first turn's.
+
+The first line said finds the thread live and is the agent's first turn; said
+while the agent is still starting, it waits behind that one start. A call
+that ends before any line reaches the agent lets it go and puts the thread's
+link back as `call_began` wrote it, so a call nobody spoke on leaves what it
+always left. A start that fails is put back the same way, without a word in
+the thread: the first line starts the agent again and meets the failure
+there. Live calls, calls to the desk, and calls that continue a thread whose
+agent is already up start nothing. Two log lines bracket it:
+
+```text
+[voice] call <id>: preparing the teammate's session
+[voice] call <id>: the teammate's session is ready after 2300ms
+```
+
+and the call's first timed turn says `session_ready=2300ms` (`-` when the
+call started no agent, or it failed).
 
 A shared speech adapter set also logs `transcription to synthesized clip` when
 its first TTS result follows transcription. That provider-only measurement
@@ -849,7 +1429,9 @@ billed per token. A call to a teammate names no call assistant; its turns
 are the teammate's own and are metered by its session, against Chat on a
 per-token key, as typed turns are. A rewrite of a reply written only to be
 read reserves on Chat like any call assistant request, and a refusal only
-means the reply's opening is said instead. `voice.call_start`
+means the reply's opening is said instead; so does an acknowledgement, whose
+speech reserves on Voice, and either refusal only means nothing is said for
+it. `voice.call_start`
 refuses a call whose paid budget is spent with that sentence; during a call
 a refused reservation ends it with the bundled budget line. A call that
 pays for nothing names no kinds, so no budget can end it.
@@ -880,7 +1462,8 @@ model from the vault's model metadata first, then the bundled catalogue; a
 sign-in or a local server costs nothing. Each model call reserves an estimate
 before it goes out: the request's bytes (prompt, history, preamble, and 2 KB
 per tool) divided by three as input tokens, plus the request's own output
-ceiling (512 tokens for an answer, 160 for a narration or a rewrite). When the response
+ceiling (512 tokens for an answer, 160 for a narration or a rewrite, 48 for
+an acknowledgement). When the response
 reports usage, the reservation is settled to what it cost: `input_tokens` at
 the input price, cache reads and writes at the catalogue's cache prices, and
 output. Anthropic reports cache tokens beside `input_tokens`; the
@@ -912,22 +1495,23 @@ OPENAI_API_KEY=... GEMINI_API_KEY=... cargo run -p hotline-core --example speech
 ```
 
 `local_speech_check` downloads one of the desk's own models from its pinned
-release, verifies and unpacks it through the desk's own code, and hears the
-speech fixtures with it, on a scratch data directory, printing how long each
-step took. It is the check that the pinned archive is still there and the
-engine links and runs on the machine at hand:
+commit, verifies it through the desk's own code, and hears the speech
+fixtures with it, on a scratch data directory, printing how long each step
+took. It is the check that the pinned files are still there and the engine
+links and runs on the machine at hand:
 
 ```sh
 cargo run --release -p hotline-core --example local_speech_check -- parakeet-tdt-110m-en
 ```
 
-On an M5 Max over a home line the English model took 5 seconds to fetch,
-check and unpack and Parakeet 24; the first clip after that took 0.5 and 1.8
+On an M5 Max over a home line, from the archives the desk used before 0.50,
+the English model took 5 seconds to fetch, check and unpack and Parakeet 24;
+the first clip after that took 0.5 and 1.8
 seconds (loading, and the run's one hash check), and each clip after it 40
 and 150 ms.
 
 The tests in `hotline-voice`'s `speech/` use mock servers on localhost and never reach the
-network. `tests/local_speech.rs` serves small fake archives on localhost, and
+network. `tests/local_speech.rs` serves small fake model files on localhost, and
 runs a real model only with `--ignored` and `HOTLINE_TEST_SPEECH_MODEL`
 naming a directory holding one.
 
@@ -937,23 +1521,26 @@ A call runs on a **live** model, which hears, talks and uses tools in one
 stream, or **Turn by turn**, where the teammate answers on its own model and
 the desk transcribes what is said and speaks the reply. `voice.front` in the
 room's settings is that choice: `{ "provider": "grok" | "openai" |
-"gpt-live", "credential": "xai" | "xai-subscription" | "openai" |
-"openai-codex", "voices": { "grok": "eve", "openai": "marin", "gpt-live":
-"cove" } }` for a live model, a voice kept per model so switching back finds
-it. Absent, or with no provider, means Grok Voice on the first
-connected xAI login or key: a live model is the default for calls to the
-desk and to a teammate. `openai` is GPT Realtime (`gpt-realtime-2.1`) on an
-OpenAI API key; a ChatGPT sign-in does not run it.
+"gpt-live" | "gemini", "credential": "xai" | "xai-subscription" | "openai" |
+"openai-codex" | "google", "voices": { "grok": "eve", "openai": "marin",
+"gpt-live": "cove", "gemini": "Sulafat" } }` for a live model, a voice kept
+per model so switching back finds it. Absent, or with no provider, means
+Grok Voice on the first connected xAI login or key: a live model is the
+default for calls to the desk and to a teammate. `openai` is GPT Realtime
+(`gpt-realtime-2.1`) on an OpenAI API key; a ChatGPT sign-in does not run
+it. `gemini` is Gemini Live (`gemini-4-live`) on a Google API key.
 
-Settings › Providers › Calls › Model has two groups. **Live** lists
+Settings › Voice › Calls › Model has two groups. **Live** lists
 `capabilities.options.live`: the realtime models the desk can open on what
 is connected (`speech::live_models`, which asks `resolve_front` of each
 model on each login or key that runs it, so nothing is listed a call could
 not run on, and a provider that is not connected is never listed), each
 once per login or key with what it runs through beside it. Where models.dev
 knows a live model's kind, the classifier agrees it is realtime (a test
-checks), and realtime models the desk has no adapter for (Gemini Live) are
-not offered. A live model chosen earlier whose provider has since gone stays
+checks), and realtime models the desk has no adapter for (Gemini's older
+Live models, its translation model) are not offered. A window takes any live
+model `options.live` lists as chosen, so a desk with a model newer than the
+window still shows it picked rather than Turn by turn. A live model chosen earlier whose provider has since gone stays
 in the list as Not connected. **Turn by turn** is one entry,
 `{ "provider": "turn-by-turn" }`. Desks up to 0.43 wrote `"legacy"` for the
 same choice, and phones of that time still do, so it reads as Turn by turn,
@@ -964,9 +1551,10 @@ The rows follow the choice. A live model shows Voice (its voices, "Eve on
 Grok subscription") and the Call assistant; it hears and speaks itself, so
 there is no Transcription or Speech row, and the hint beneath reads "Talk
 over it to interrupt." Turn by turn shows Transcription (transcription
-models, plus this Mac's own recognizer where the window has one, and the
-Models on the desk fold), Speech (each speaking model's voices, "Phonon ·
-Zoey") and the Call assistant, with "Tap to interrupt." beneath. Each of
+models, plus this Mac's own recognizer where the window has one), Speech
+(each speaking model's voices, "Phonon · Zoey"), the Call assistant, the
+Acknowledge while the teammate thinks switch, and Words to listen for once
+a desk model hears, with "Tap to interrupt." beneath. Each of
 Transcription and Speech says what runs it and its price from the voice
 ledger (`ledger::stt_cost`, `ledger::tts_cost`: "Parakeet · free", "Phonon
 through Ollama · free", "Groq · $0.001 a minute"), and carries a small tag
@@ -1001,15 +1589,50 @@ created at `chatgpt.com/backend-api/codex/realtime/calls` with the login's
 bearer and account, joined by a sideband socket at
 `wss://api.openai.com/v1/live/<call id>`. The desk is the peer and sends
 the person's audio up as Opus over RTP, 20 ms packets at 48 kHz paced by
-the adapter and filled with silence when the microphone is quiet or held;
-the model's speech (24 kHz PCM, the front's own rate), what each side said
-and its work requests come back on the sideband. It takes no tools on the
-session: client `delegation` invokes the bridge's `work_on_it`, which runs the
-same call-thread work as the other fronts. There is no intermediate call
-assistant. A line for the person goes in on the `speakable` channel, which
-the model says in its own words rather than verbatim.
+the adapter and filled with silence when the microphone is quiet or held.
+The model's speech comes back on the same peer's `sendrecv` Opus track and
+is played as the Codex app plays it: reordered by a small jitter buffer
+(40 ms at most for a missing packet), decoded straight to 24 kHz mono (the
+front's own rate) with packet-loss concealment, and sent to the window in
+pieces of up to 60 ms; quiet between replies is dropped, and a reply's end
+waits for the rest of its speech on the track. The sideband carries a PCM
+copy of the speech, played only when no RTP comes on the track within 3 s
+(the log says which source a call uses and the codec negotiated); what
+each side said and the model's work requests come back on the sideband.
+It takes no tools on the
+session: each client `delegation` names one of the front's tools and takes
+that tool's route, as another front's tool call does. There is no
+intermediate call assistant. A line for the person, and a delegation's
+answered result, go in on the `speakable` channel, which the model says in
+its own words rather than verbatim. Each reply logs how its speech reached
+the desk (`[voice] GPT-Live reply audio:` its source, length, frames or
+chunk sizes, the largest gap between track frames, packets lost, concealed,
+late or repeated, and how late its latest piece came against the window's
+80 ms start), so a gap in the speech can be told from an artefact of
+playback (task-592). In a debug build only, `HOTLINE_VOICE_DUMP=<dir>`
+writes each GPT-Live call's track and sideband speech there as two 24 kHz
+mono WAVs, to compare. Creating the call logs the instructions' length in bytes and the HTTP status
+(`[voice] gpt-live-1-codex session=… call create:`), and each sideband
+event received, sent or held for `session.started` logs one line in the
+socket providers' style (`… +<ms>ms received event=<type>`): the type, and
+only sizes, roles, channels or an error's code besides, never words,
+instructions, ids or credentials. Speech chunks are left to the per-reply
+line. A session event says how many bytes of instructions the server
+echoes against those sent, or that it echoes none.
 The sign-in cannot use `responses` delegation: the service refuses its
-validation connection with HTTP 401. The server stops a reply itself when the person talks; the
+validation connection with HTTP 401. Its instructions go in once, when the
+call is created: the session refuses `session.update` of them
+(`immutable_field_update`), so the call's context as it changes goes on the
+quiet `commentary` channel as `session.context.append`, the parts of the
+same text that changed since the model was last given it, each whole or,
+for a long part that only gained lines, its first line and the new lines.
+That text leaves out what the call itself carried (the person's lines on
+it, the replies to them, and the tools of a turn that has said nothing
+yet) and names running work without its latest step, so it changes only
+when something reaches the chat from elsewhere, work starts or ends, or
+the call posts: when it changed with every tool the teammate ran (44
+updates in two and a half minutes on 2026-12-08), the model narrated the
+steps. The server stops a reply itself when the person talks; the
 adapter reports the person's new turn as a barge-in so the client cuts its
 playback. Lines wait for `session.started`. Creating the call is retried on
 a 5xx or an unreachable server, and a dropped sideband is joined again. A
@@ -1022,6 +1645,81 @@ a minute later. A call the server no longer knows or a failed peer asks the
 call runtime to reconnect with its transcript. A replacement that fails
 ends the live call with a persistent reason, never as Turn by turn. GPT-Live
 costs nothing against the Voice budget.
+
+`gemini` is Gemini Live (`gemini-4-live`) on a Google API key, the key the
+desk's Gemini speech uses (`hotline-voice`'s `realtime/gemini.rs`, its own
+driver: the protocol shares nothing with the other two sockets). One
+WebSocket to `generativelanguage.googleapis.com` speaks `BidiGenerateContent`
+with the key in the `x-goog-api-key` header, never in the URL. The first
+message is a `setup` holding the whole call: the standing context as the
+system instruction, the front's tools as `NON_BLOCKING` function declarations
+with `parametersJsonSchema`, the voice (Gemini's 30 prebuilt voices, the
+same list its speech offers, Sulafat first), transcription both ways, the
+context window and session resumption; nothing else is sent before
+`setupComplete`. It hears 16 kHz (`Realtime::input_rate`), so the window's
+16 kHz microphone goes up as it came, where the 24 kHz fronts take it
+resampled; it speaks 24 kHz. What the protocol leaves to the client:
+
+- A new standing context is a `contextUpdate` of the system instruction,
+  sent once the reply in progress ends, the latest winning, and not at all on
+  a connection about to be left (the next opens with it).
+- A tool result names its call by id and name. One the model should speak
+  after is scheduled `WHEN_IDLE`, one it should not `SILENT`, so no reply is
+  asked for. The two Google pages disagree on where `scheduling` goes (the
+  API reference on the response, the tools guide inside it), so both carry
+  it. A result for a call the server cancelled (`toolCallCancellation`), or
+  one asked on a connection since replaced, is not sent; a call cancelled
+  while held is never delivered.
+- A line to say (prefixed `SAY_THIS`) and a text turn are a `clientContent`
+  user turn, which cuts off a reply in progress, so each waits until the
+  model is not speaking, the caller's turn is heard and no answer is owed,
+  and goes once, one at a time.
+- The caller's words come as transcription pieces with no ordering promise
+  against the reply. They make one `Heard` per caller turn, 300 ms after the
+  last piece once the turn ended (its reply began, the reply ended, or 3 s
+  of nothing), at most 1.5 s after it ended. A tool call the model makes
+  before that turn is heard waits for it, so the core's fresh-words gate
+  sees the words first; output nobody asked for opens such a turn too, so a
+  call that comes before any transcription waits the same bounded 1.5 s. A
+  turn always ends in a `Heard`, an empty one when no words came in time, so
+  a held call goes on with the words before it already spent and is refused;
+  words that come later are their own `Heard`.
+- `interrupted`, or a `voiceActivity` start, is the caller's barge-in:
+  `SpeechStarted` once, and the rest of the cut reply is dropped until its
+  `turnComplete`. Gemini keeps only what it sent, so the played length has no
+  wire event; it is noted in the transcript a fresh session reads.
+- After a second without microphone audio the adapter sends
+  `audioStreamEnd`, so the server flushes what it holds.
+- A connection lasts about ten minutes. A `goAway` moves the call to a new
+  connection between replies (at the latest two seconds before the time it
+  gives), resumed from the latest resumable `sessionResumptionUpdate`
+  handle; that is a `Renewed` with no `Reconnecting`. A lost connection
+  reports `Reconnecting`, resumes the same way, three tries a doubling wait
+  apart, then `Renewed`. A resumed session keeps the tool calls still
+  waiting for a result, so a result that comes after the resume is sent,
+  and a call id already delivered is not delivered again if the server
+  sends it once more. A refused handle, or none, opens a fresh session
+  whose instructions carry the conversation so far, as the other fronts'
+  renewals do, with a line for each call the old session left waiting:
+  the desk took it, its answer did not reach this session, do not call it
+  again.
+- The socket is `wss` only; a plain `ws` address is taken only by the
+  tests' own server (`cfg(test)` or the `test-support` feature), so the key
+  never crosses the network in the clear.
+
+The context window is held tight in one constant: past 16,000 tokens Gemini
+drops the oldest turns down to 8,000. Every turn bills the whole retained
+context again at the audio input rate, with no caching (the Live API best
+practices), so the window decides the cost of a long call. Gemini Live is
+charged at $0.12 a minute against the Voice budget: audio heard at $3.00 and
+spoken at $12.00 a million tokens, about $0.005 and $0.018 a minute, plus
+about 12,000 tokens re-billed at three turns a minute once the window is
+full ([pricing](https://aistudio.google.com/docs/pricing)).
+
+Hotline shows no line, card or confirmation about what a provider does with
+what is sent on a key (Google's terms, for one, differ between a free-tier
+Gemini key and a paid one): the person chose the key and its terms, and
+those are between them and the provider.
 
 A call resolves the selected front from the vault at start. The core follows
 Settings when `mode` is omitted, requires live for `mode: "front"`, and accepts

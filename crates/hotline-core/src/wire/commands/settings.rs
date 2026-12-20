@@ -4,7 +4,6 @@ use super::{append, now};
 use crate::contract::WebSearchProvider;
 use crate::log::Log;
 use crate::room;
-use crate::session::consent;
 use crate::wire::RoomHandle;
 use serde_json::{Map, Value, json};
 use std::sync::Arc;
@@ -70,14 +69,23 @@ pub(super) async fn apply_update(
         *value = room.protect_mcp_settings(value)?;
     }
     let servers = patch.contains_key("mcpServers");
-    let before = server_ids(log);
+    let models_dev = patch.contains_key(room::MODELS_DEV);
     if servers {
         room.invalidate_all()?;
     }
     let updated = update_settings(log, patch)?;
+    // The live catalogue's switch is in force at once, not at the next start:
+    // off puts the build's snapshot back and stops a fetch under way from
+    // landing; on reads what was kept again.
+    if models_dev {
+        if room::models_dev(log) {
+            crate::models::live::resume(log.root());
+        } else {
+            crate::models::live::forget();
+        }
+    }
     if servers {
         forget_removed_servers(log)?;
-        clear_consent_for_new_servers(log, &before)?;
         // Replacing or deleting legacy sources also removes their
         // superseded plaintext values from the room's history.
         log.migrate_mcp_settings(|value| {
@@ -154,21 +162,6 @@ pub(super) fn server_ids(log: &Log) -> Vec<String> {
         .flatten()
         .filter_map(|server| server["id"].as_str().map(String::from))
         .collect()
-}
-
-/// A server added to the desk reaches every teammate whose policy grants all
-/// of them, which takes away the person's standing consent to hand each of
-/// those work (see [`consent`]).
-fn clear_consent_for_new_servers(log: &Log, before: &[String]) -> Result<(), String> {
-    let after = server_ids(log);
-    for mut persona in room::roster(log) {
-        if let Some(why) = consent::widened(&persona, &persona, before, &after) {
-            consent::clear(log, &mut persona, why)?;
-            persona.updated_at = now();
-            room::append_persona(log, &persona)?;
-        }
-    }
-    Ok(())
 }
 
 /// A tool source removed from settings leaves every teammate's grant with

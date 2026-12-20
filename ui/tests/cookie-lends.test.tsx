@@ -99,22 +99,22 @@ async function mountPane(computer: boolean) {
 		restores.push(() => delete shell.__hotlineDesk);
 	}
 	const { SecretRows } = await import("../src/components/teammate/SecretRows");
-	await act(async () => root.render(<SecretRows personaId="kit" teammate="Kit" granted={[]} computer={computer} disabled={false} onChange={() => {}} />));
+	await act(async () => root.render(<SecretRows personaId="kit" teammate="Kit" grants={[]} computer={computer} asPerson={false} disabled={false} onChange={() => {}} />));
 }
 
-test("Cookies sits under the teammate's secrets, with Add Cookies at its head, and the pane reads no browser", async () => {
+test("Cookies sits under the teammate's secrets, with Add cookies at its head, and the pane reads no browser", async () => {
 	await mountPane(true);
 	expect(text()).toContain("Cookies");
-	expect(text()).toContain("Add Cookies");
+	expect(text()).toContain("Add cookies");
 	expect(text()).toContain("github.com");
 	expect(text()).toContain("From Brave");
 	expect(commands()).not.toContain("computer.cookies.lendable");
 	for (const word of ["lend", "Lend", "lent", "Lent"]) expect(text()).not.toContain(word);
 });
 
-test("Add Cookies reads the sites only when opened, and a press shares one that lands as a row", async () => {
+test("Add cookies reads the sites only when opened, and a press shares one that lands as a row", async () => {
 	await mountPane(false);
-	await act(async () => button("Add Cookies").click());
+	await act(async () => button("Add cookies").click());
 	expect(commands().filter((cmd) => cmd === "computer.cookies.lendable")).toHaveLength(1);
 	const search = container.querySelector<HTMLInputElement>("input[placeholder='Search sites']");
 	expect(search).not.toBeNull();
@@ -157,15 +157,16 @@ test("Settings › Secrets has Cookie Sources, a switch each, and In Use, which 
 	const { SecretsSection } = await import("../src/components/Secrets");
 	const opened: string[] = [];
 	await act(async () => root.render(<SecretsSection team={[{ id: "kit" }]} onOpenTeammate={(id) => opened.push(id)} />));
-	expect(text()).toContain("Cookie Sources");
-	expect(text()).toContain("Brave · George");
+	expect(text()).toContain("Cookie sources");
+	// The browser is the row's title, its profile the mono tag after it.
+	expect(text()).toContain("BraveGeorge");
 	const toggle = container.querySelector<HTMLInputElement>("input[aria-label='Brave · George']")!;
 	expect(toggle.checked).toBe(true);
 	await act(async () => toggle.click());
 	expect(asked.at(-1)).toEqual({ cmd: "computer.cookies.source.set", params: { browserId: "brave", profileId: "Default", on: false } });
 	expect(container.querySelector<HTMLInputElement>("input[aria-label='Brave · George']")!.checked).toBe(false);
-	expect(text()).toContain("In Use");
-	expect(text()).toContain("Kit · github.com, linear.app");
+	expect(text()).toContain("Holding your cookies");
+	expect(text()).toContain("Kitgithub.com, linear.app");
 	await act(async () => button("Kit").click());
 	expect(opened).toEqual(["kit"]);
 	expect(commands()).not.toContain("computer.cookies.lendable");
@@ -176,7 +177,7 @@ test("A server's Settings › Secrets has no Cookie Sources, since it shares no 
 	const { SecretsSection } = await import("../src/components/Secrets");
 	await act(async () => root.render(<SecretsSection team={[{ id: "kit" }]} />));
 	expect(commands()).toContain("computer.cookies.sources");
-	expect(text()).not.toContain("Cookie Sources");
+	expect(text()).not.toContain("Cookie sources");
 	expect(text()).not.toContain("Looking for browsers");
 });
 
@@ -186,4 +187,12 @@ test("an end reads as today, tomorrow or its date", async () => {
 	expect(endsWords(noon + 60 * 60 * 1000, noon)).toBe("Ends today");
 	expect(endsWords(noon + DAY, noon)).toBe("Ends tomorrow");
 	expect(endsWords(noon + 3 * DAY, noon)).toMatch(/^Ends Nov 8$/);
+});
+
+test("cookies shared for a site on this machine are readable by the teammate's programs, and said so", async () => {
+	lends = [github, { id: "dev", teammate: "kit", site: "localhost:3000", browserName: "Brave", profileName: "George", lentAt: 3 }];
+	await mountPane(true);
+	const rows = [...document.querySelectorAll("button[aria-expanded]")].map((row) => row.textContent ?? "");
+	expect(rows.find((row) => row.startsWith("localhost:3000"))).toContain("Readable by this teammate's programs");
+	expect(rows.find((row) => row.startsWith("github.com"))).not.toContain("Readable");
 });

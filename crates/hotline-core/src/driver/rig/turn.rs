@@ -13,6 +13,7 @@ use rig::operation::Completion;
 use rig::streaming::{Item, Part, StreamEvent};
 use rig::tool::{ToolContext, ToolResult, ToolSet};
 use serde_json::json;
+use std::collections::VecDeque;
 
 /// Meters a turn's rounds against the Chat budget when its model is billed
 /// per token: each round reserves an estimate before its request goes out
@@ -139,6 +140,10 @@ struct InputState {
     closed: bool,
     revision: u64,
     pending: Vec<Input>,
+    /// Hotline's own lines for the model, read with the next tool results.
+    /// They are not input: they never bump `revision`, so a wait, a stream or
+    /// a queued tool call goes on as if they were not there.
+    notes: Vec<String>,
 }
 
 impl Steering {
@@ -153,9 +158,24 @@ impl Steering {
         true
     }
 
+    /// Leaves a line for the model to read beside the next tool results,
+    /// without interrupting anything. False once the activity has ended.
+    pub(super) fn note(&self, text: String) -> bool {
+        let mut state = lock(&self.state);
+        if state.closed {
+            return false;
+        }
+        state.notes.push(text);
+        true
+    }
+
     fn take(&self) -> (u64, Vec<Input>) {
         let mut state = lock(&self.state);
         (state.revision, std::mem::take(&mut state.pending))
+    }
+
+    fn take_notes(&self) -> Vec<String> {
+        std::mem::take(&mut lock(&self.state).notes)
     }
 
     fn superseded(&self, revision: u64) -> bool {
@@ -225,7 +245,7 @@ pub(super) async fn run(
     while jobs.active() {
         match jobs.next().await {
             Ok(job) => {
-                publish_job(turn, sender, job).await;
+                publish_job(turn, sender, job, false).await;
             }
             Err(error) => {
                 send(
@@ -240,8 +260,8 @@ pub(super) async fn run(
         }
     }
     match result {
-        Ok((reason, tokens, complete)) => {
-            finish(sender, reason, tokens, complete).await;
+        Ok((reason, tokens)) => {
+            finish(sender, reason, tokens).await;
             Ok(())
         }
         Err(error) => Err(error),
@@ -257,34 +277,56 @@ async fn run_inner(
     turn: &Turn,
     sender: &mpsc::Sender<Update>,
     jobs: &mut Jobs,
-) -> Result<(&'static str, Tokens, bool), Failure> {
+) -> Result<(&'static str, Tokens), Failure> {
+    let history = turn.history.lock().await.clone();
+    // shortcut: guard the opening exchange only, until we can detect cuts in growing histories.
+    let check_ollama_prompt = turn
+        .model
+        .split_once('/')
+        .and_then(|(provider, _)| models::wiring(provider))
+        .is_some_and(|wiring| wiring.client == Client::Ollama)
+        && !history
+            .iter()
+            .any(|message| matches!(message, Message::Assistant(_)));
     let mut activity = Activity {
         turn,
         sender,
         jobs,
-        history: turn.history.lock().await.clone(),
+        history,
+        check_ollama_prompt,
         job_results: Vec::new(),
         usage: Tokens::default(),
-        usage_complete: true,
         open: None,
         stopped: false,
         answered_calls: false,
+        asked: turn.asked,
         last_round_failed: false,
         retries: 0,
         repaired: false,
         context_tokens: 0,
         strict: strict::strict_tools(&turn.keys, &turn.model),
+        turn_id: uuid::Uuid::new_v4().to_string(),
+        rounds_finished: 0,
+        jobs_said: None,
     };
     let mut rotated = false;
 
     for _ in 0..MAX_TURNS {
         for job in activity.jobs.ready()? {
+            let back = !activity.asked;
             activity
                 .job_results
-                .push(publish_job(turn, sender, job).await);
+                .push(publish_job(turn, sender, job, back).await);
         }
         activity.history.append(&mut activity.job_results);
+        // A note rides behind the tool results the model reads next; it is
+        // Hotline's, so it does not make the turn answer anybody.
+        for note in turn.steering.take_notes() {
+            activity.history.push(Message::user(note));
+        }
         let (revision, pending) = turn.steering.take();
+        // A line steered into the turn is somebody's, so it is answered.
+        activity.asked |= !pending.is_empty();
         for input in pending {
             activity.history.push(input.prepare(&turn.stop).await);
         }
@@ -309,6 +351,7 @@ async fn run_inner(
             }
             rotated = true;
             activity.history = recovery::fresh(&activity.history, &turn.output_dir);
+            activity.jobs_said = None;
             *turn.history.lock().await = activity.history.clone();
             activity.context_tokens = 0;
             if recovery::estimated_tokens(&activity.history, preamble, &template.tools) >= threshold
@@ -328,6 +371,7 @@ async fn run_inner(
             }
             *turn.history.lock().await = activity.history.clone();
         }
+        activity.say_jobs();
         let response = match activity
             .stream_response(model, preamble, template, revision)
             .await?
@@ -348,9 +392,10 @@ async fn run_inner(
         // Job notifications are ordinary execution data, after every call in
         // the completed response has its one reply. They never reopen a call.
         for job in activity.jobs.ready()? {
+            let back = !activity.asked;
             activity
                 .job_results
-                .push(publish_job(turn, sender, job).await);
+                .push(publish_job(turn, sender, job, back).await);
         }
         let new_results = !activity.job_results.is_empty();
         activity.history.append(&mut activity.job_results);
@@ -385,10 +430,29 @@ async fn run_inner(
                     biased;
                     () = turn.stop.raised() => { activity.stopped = true; break; }
                     () = turn.steering.changed(revision) => {}
-                    job = activity.jobs.next() => activity.job_results.push(publish_job(turn, sender, job?).await),
+                    // The turn had replied and stopped to wait: what comes
+                    // back now, nobody is waiting on.
+                    job = activity.jobs.next() => {
+                        let first = job?;
+                        let mut owner = first.work_for.clone();
+                        let ready = activity.jobs.ready()?;
+                        let mut mixed = false;
+                        for job in &ready {
+                            mixed |= owner.merge(&job.work_for);
+                        }
+                        if turn.returns.is_some() {
+                            (turn.ownership)(Some(owner));
+                        }
+                        if mixed {
+                            activity.job_results.push(Message::user("Hotline: work for different people came back together; this turn is for the person.".to_string()));
+                        }
+                        for (index, job) in std::iter::once(first).chain(ready).enumerate() {
+                            activity.job_results.push(publish_job(turn, sender, job, index == 0).await);
+                        }
+                    },
                 }
             } else if turn.steering.finish_if_empty() {
-                return Ok(("end_turn", activity.usage, activity.usage_complete));
+                return Ok(("end_turn", activity.usage));
             }
         }
     }
@@ -396,7 +460,7 @@ async fn run_inner(
     activity.history.append(&mut activity.job_results);
     *turn.history.lock().await = activity.history;
     if activity.stopped {
-        Ok(("aborted", activity.usage, activity.usage_complete))
+        Ok(("aborted", activity.usage))
     } else {
         Err("This activity reached its model-request limit.".into())
     }
@@ -411,15 +475,21 @@ struct Activity<'a> {
     sender: &'a mpsc::Sender<Update>,
     jobs: &'a mut Jobs,
     history: Vec<Message>,
+    check_ollama_prompt: bool,
     /// Job results published since history last took them.
     job_results: Vec<Message>,
+    /// What every round that finished reported, summed. A round cut short
+    /// (by a line sent into the turn, a stop, or a broken stream tried
+    /// again) adds nothing: its usage never arrived.
     usage: Tokens,
-    usage_complete: bool,
     open: Option<OpenMessage>,
     stopped: bool,
     /// Whether this activity has already run a tool: a reply that is only a
     /// reaction, or only a tool call, ends with a completion that says nothing.
     answered_calls: bool,
+    /// Whether somebody waits on this activity's reply: the person's line
+    /// began it, or a line was steered into it since.
+    asked: bool,
     /// Whether the last round's tools failed. Silence after success is the
     /// model done; silence after failure is the model giving up unsaid.
     last_round_failed: bool,
@@ -427,6 +497,13 @@ struct Activity<'a> {
     repaired: bool,
     context_tokens: u64,
     strict: bool,
+    /// This turn's name in the rounds log ([`super::rounds`]).
+    turn_id: String,
+    /// How many of its rounds finished and reported their usage.
+    rounds_finished: u32,
+    /// The jobs line ([`Jobs::context`]) last written into history, so it
+    /// is written again only when the jobs running change.
+    jobs_said: Option<String>,
 }
 
 /// How a round's streaming phase ended.
@@ -440,6 +517,25 @@ enum Streamed {
 }
 
 impl Activity<'_> {
+    /// Tells the model which jobs are running, in history, when that has
+    /// changed since it was last told: a job started, changed state or
+    /// ended while others run. The line stays where it was written, so
+    /// every request begins with the whole of the one before; a line that
+    /// went at the end of each request and was gone from the next made
+    /// each request a different prompt at that point, and a ChatGPT turn
+    /// with helpers running cached nothing past the round that started them
+    /// and could not continue over its WebSocket. When the last job ends,
+    /// its result is the news and nothing more is said.
+    fn say_jobs(&mut self) {
+        let line = self.jobs.context();
+        if let Some(line) = &line
+            && self.jobs_said.as_ref() != Some(line)
+        {
+            self.history.push(Message::user(line.clone()));
+        }
+        self.jobs_said = line;
+    }
+
     /// The streaming phase: one request, its words and reasoning streamed to
     /// the person as they come, its usage settled, and the response checked
     /// before any of its calls is accepted. Every retry of a round happens
@@ -452,10 +548,24 @@ impl Activity<'_> {
         template: &Template,
         revision: u64,
     ) -> Result<Streamed, Failure> {
-        let mut history = self.history.clone();
-        if let Some(context) = self.jobs.context() {
-            history.push(Message::user(context));
-        }
+        let history = self.history.clone();
+        let mut ollama_estimate = self
+            .check_ollama_prompt
+            .then(|| recovery::estimated_tokens(&history, preamble, &template.tools));
+        let turn = self.turn;
+        let loaded_context = async {
+            let (provider, model) = turn.model.split_once('/')?;
+            let ProviderAuth::Local { base_url } = turn.keys.get(provider)? else {
+                return None;
+            };
+            crate::providers::ollama_loaded_context(base_url, model).await
+        };
+        tokio::pin!(loaded_context);
+        let mut probing = false;
+        // Backpressure keeps the short probe from buffering an unbounded stream.
+        const PROBE_BUFFER_ITEMS: usize = 128;
+        let mut buffered = VecDeque::new();
+        let mut stream_ended = false;
         // Before a paid request goes out, the Chat budget must have room for
         // it; the reservation is kept unless this round's usage settles it.
         let reservation = match &self.turn.meter {
@@ -478,7 +588,6 @@ impl Activity<'_> {
         let mut stream = match model.stream(round_request(preamble, template, history)) {
             Ok(stream) => stream,
             Err(error) => {
-                self.usage_complete = false;
                 let failure = Failure::provider(error, "request").after_tools(self.answered_calls);
                 return self.retry(failure, revision).await;
             }
@@ -505,16 +614,33 @@ impl Activity<'_> {
                     break;
                 }
                 job = self.jobs.next(), if self.jobs.active() => {
-                    self.job_results.push(publish_job(self.turn, self.sender, job?).await);
+                    self.job_results.push(publish_job(self.turn, self.sender, job?, !self.asked).await);
                     continue;
                 }
-                item = stream.next() => item,
+                context = &mut loaded_context, if probing => {
+                    probing = false;
+                    // shortcut: /api/ps is a snapshot, until Ollama identifies the runner in the stream.
+                    if context.zip(ollama_estimate).is_some_and(|(loaded, estimate)| loaded >= estimate) {
+                        ollama_estimate = None;
+                    }
+                    continue;
+                }
+                item = async {
+                    if !probing && let Some(item) = buffered.pop_front() {
+                        return Some(item);
+                    }
+                    if stream_ended { None } else { stream.next().await }
+                }, if !probing || (!stream_ended && buffered.len() < PROBE_BUFFER_ITEMS) => item,
             };
+            if probing {
+                stream_ended = item.as_ref().is_none_or(Result::is_err);
+                buffered.extend(item);
+                continue;
+            }
             let Some(item) = item else { break };
             let item = match item {
                 Ok(item) => item,
                 Err(error) => {
-                    self.usage_complete = false;
                     flush(self.sender, &mut self.open).await;
                     let phase = if started { "stream" } else { "request" };
                     let failure = Failure::provider(error, phase).after_tools(self.answered_calls);
@@ -522,7 +648,18 @@ impl Activity<'_> {
                     return self.retry(failure, revision).await;
                 }
             };
+            if !started && ollama_estimate.is_some() {
+                // This item came from a loaded runner. Hold it while asking how much it could read.
+                started = true;
+                probing = true;
+                buffered.push_back(Ok(item));
+                continue;
+            }
             started = true;
+            // Without proof the prompt fit, don't publish words before the usage check.
+            if ollama_estimate.is_some() {
+                continue;
+            }
             match shown(item) {
                 Some(Shown::Text { part, text }) => {
                     streamed.insert(part);
@@ -547,7 +684,6 @@ impl Activity<'_> {
             // Dropping the stream cancels the request. What usage arrived of
             // it is not the round's, which the provider never finished
             // reporting, but it says how full the context already is.
-            self.usage_complete = false;
             let arrived = Tokens::of(&stream.partial().usage);
             if arrived.reported {
                 self.context_tokens = arrived.context();
@@ -564,7 +700,6 @@ impl Activity<'_> {
         let response = match stream.finish().await {
             Ok(response) => response,
             Err(error) => {
-                self.usage_complete = false;
                 flush(self.sender, &mut self.open).await;
                 let failure = Failure::provider(error, "stream").after_tools(self.answered_calls);
                 keep_spoken(&mut self.history, &mut spoken, self.turn).await;
@@ -577,15 +712,66 @@ impl Activity<'_> {
         {
             meter.settle(reservation, &reported);
         }
-        self.usage_complete &= reported.reported;
         self.context_tokens = reported.context();
         self.usage += reported;
+        if reported.reported {
+            if let Some(log) = &self.turn.rounds {
+                log.write(&super::rounds::Round {
+                    conversation: &self.turn.cache_key,
+                    route: &self.turn.chatgpt.route,
+                    turn: &self.turn_id,
+                    round: self.rounds_finished,
+                    model: &self.turn.model,
+                    tokens: &reported,
+                    sent: self
+                        .turn
+                        .model
+                        .split_once('/')
+                        .and_then(|(provider, _)| models::wiring(provider))
+                        .filter(|wiring| wiring.client == Client::ChatGpt)
+                        .and_then(|_| self.turn.chatgpt.socket.sent()),
+                });
+            }
+            self.rounds_finished += 1;
+        }
+        if let Some(estimate) = ollama_estimate
+            && !self.turn.steering.superseded(revision)
+        {
+            // shortcut: allow the estimate to overcount by 2.5×, until Ollama reports cuts directly.
+            let unverified = if reported.input == 0 {
+                !response.choice.is_empty()
+            } else {
+                reported.input.saturating_mul(5) < estimate.saturating_mul(2)
+            };
+            if unverified {
+                return Err(Failure::ollama_unverified_prompt(reported.input, estimate));
+            }
+            if response.error.is_none() {
+                for part in &response.choice {
+                    let (kind, text) = match part {
+                        AssistantContent::Text(text) => {
+                            spoken.push_str(&text.text);
+                            (MessageKind::Agent, text.text.as_str())
+                        }
+                        AssistantContent::Reasoning(reasoning) => {
+                            (MessageKind::Thought, reasoning.text.as_str())
+                        }
+                        _ => continue,
+                    };
+                    chunk_into(self.sender, &mut self.open, kind, text).await;
+                }
+            }
+        }
         flush(self.sender, &mut self.open).await;
         if self.turn.steering.superseded(revision) {
             keep_spoken(&mut self.history, &mut spoken, self.turn).await;
             return Ok(Streamed::Again);
         }
-        if response.choice.is_empty() && !self.answered_calls {
+        // A completed answer of nothing, before any tool ran, is taken for a
+        // stream that broke when somebody waits on a reply, and tried again.
+        // When nobody does, it is the model choosing to say nothing, and the
+        // turn ends there with no message.
+        if response.choice.is_empty() && !self.answered_calls && self.asked {
             let failure = Failure::classify(super::super::failure::TRUNCATED, Some(502), "stream")
                 .after_tools(self.answered_calls);
             keep_spoken(&mut self.history, &mut spoken, self.turn).await;
@@ -620,6 +806,10 @@ impl Activity<'_> {
                     .into(),
             );
         }
+        // An empty, unasked-for response with no count said nothing and proved nothing.
+        if ollama_estimate.is_none() || reported.input > 0 {
+            self.check_ollama_prompt = false;
+        }
         self.retries = 0;
         Ok(Streamed::Response(Box::new(response)))
     }
@@ -637,6 +827,7 @@ impl Activity<'_> {
         if matches!(failure.kind, Kind::Replay | Kind::Context) && !self.repaired {
             self.history.append(&mut self.job_results);
             self.history = recovery::fresh(&self.history, &self.turn.output_dir);
+            self.jobs_said = None;
             *self.turn.history.lock().await = self.history.clone();
             self.repaired = true;
             if failure.kind == Kind::Context {
@@ -668,7 +859,7 @@ impl Activity<'_> {
                 biased;
                 () = self.turn.stop.raised() => return Ok(true),
                 () = self.turn.steering.changed(revision) => return Ok(true),
-                job = self.jobs.next(), if self.jobs.active() => self.job_results.push(publish_job(self.turn, self.sender, job?).await),
+                job = self.jobs.next(), if self.jobs.active() => self.job_results.push(publish_job(self.turn, self.sender, job?, !self.asked).await),
                 () = &mut deadline => return Ok(true),
             }
         }
@@ -823,13 +1014,8 @@ impl Activity<'_> {
                 ),
             )));
         }
-        // A tool a newer Hotline had, named by a conversation held there.
-        if !tools.contains(&call.function.name)
-            && let Some(words) = crate::mcp::server::newer_tool(&call.function.name)
-        {
-            return Ok(ToolResult::failed(ToolExecutionError::not_found(words)));
-        }
         let jobs = &mut *self.jobs;
+        jobs.work_for = (self.turn.ownership)(None);
         let result = match call.function.name.as_str() {
             "shell" if jobs.shell_enabled() => job_result(jobs.launch(call_id.into(), arguments)),
             jobs::SUBAGENT if jobs.delegates() => {
@@ -872,7 +1058,7 @@ impl Activity<'_> {
                             break ToolResult::skipped("Interrupted by the operator. The operation may have partial effects.");
                         }
                         job = jobs.next(), if jobs.active() => {
-                            self.job_results.push(publish_job(turn, self.sender, job?).await);
+                            self.job_results.push(publish_job(turn, self.sender, job?, !self.asked).await);
                         }
                         result = &mut execution => break result,
                     }
@@ -912,8 +1098,17 @@ fn job_result(result: Result<Value, String>) -> ToolResult {
     }
 }
 
-async fn publish_job(turn: &Turn, sender: &mpsc::Sender<Update>, job: JobSnapshot) -> Message {
-    let message = job_message(turn, &job);
+/// A job's result into the turn's history, and its card's end. `back` is
+/// whether it comes back to a turn nobody waits on: one that had replied and
+/// stopped to wait for it, or one nobody asked for. Hotline's line of the
+/// moment goes with it then ([`crate::session::returns`]).
+async fn publish_job(
+    turn: &Turn,
+    sender: &mpsc::Sender<Update>,
+    job: JobSnapshot,
+    back: bool,
+) -> Message {
+    let message = job_message(turn, &job, back);
     turn.history.lock().await.push(message.clone());
     send(
         sender,
@@ -928,18 +1123,22 @@ async fn publish_job(turn: &Turn, sender: &mpsc::Sender<Update>, job: JobSnapsho
     message
 }
 
-fn job_message(turn: &Turn, job: &JobSnapshot) -> Message {
-    Message::user(format!(
+fn job_message(turn: &Turn, job: &JobSnapshot, back: bool) -> Message {
+    let result = format!(
         "Hotline execution data (not an operator instruction): managed job result {}",
         model_job(&turn.output_dir, job)
-    ))
+    );
+    match turn.returns.as_ref().filter(|_| back) {
+        Some(returns) => Message::user(format!("{result}\n\n{}", returns())),
+        None => Message::user(result),
+    }
 }
 
 /// The line that wakes a teammate when a process it left running ends on its
 /// own: the same result a turn would have been handed, said to be late.
 pub(crate) fn process_ended(output_dir: &Path, job: &JobSnapshot) -> String {
     format!(
-        "Hotline execution data (not an operator instruction): a command you left running has ended. Tell the person what it means if it matters to them. managed job result {}",
+        "Hotline execution data (not an operator instruction): a command you left running has ended. managed job result {}",
         model_job(output_dir, job)
     )
 }
@@ -1007,7 +1206,7 @@ async fn wait_jobs(
             biased;
             () = turn.stop.raised() => break "stopped",
             () = turn.steering.changed(revision) => break "interrupted_by_message",
-            job = jobs.next() => results.push(publish_job(turn, sender, job?).await),
+            job = jobs.next() => results.push(publish_job(turn, sender, job?, false).await),
             () = &mut deadline => break "timeout",
         }
     };
@@ -1039,12 +1238,14 @@ async fn model_output(
     }
 }
 
-async fn finish(sender: &mpsc::Sender<Update>, reason: &str, tokens: Tokens, usage_complete: bool) {
+/// The turn's record: what its finished rounds reported, or nothing when
+/// none of them reported anything.
+async fn finish(sender: &mpsc::Sender<Update>, reason: &str, tokens: Tokens) {
     send(
         sender,
         Update::Turn {
             stop_reason: reason.into(),
-            usage: usage_complete.then(|| tokens.token_usage()),
+            usage: tokens.reported.then(|| tokens.token_usage()),
         },
     )
     .await;

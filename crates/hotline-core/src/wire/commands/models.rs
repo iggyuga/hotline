@@ -5,6 +5,8 @@ use super::settings::update_settings;
 use crate::contract::{Persona, SessionConfigCategory, SessionInfo, SessionState};
 use crate::driver::HOTLINE_BACKEND_ID;
 use crate::driver::acp::catalog;
+use crate::driver::acp::efforts as launch_effort;
+use crate::driver::rig::{FAST_CONFIG, choice_of, is_standard, tier_of};
 use crate::log::Log;
 use crate::room;
 use crate::wire::RoomHandle;
@@ -98,8 +100,8 @@ pub(super) async fn set_model(
     }
 
     let before = offered_info(log, room, persona_id);
-    let place = Placing::new(log, &persona, &before, model_id);
-    let landed = levels_of(&persona, &before, model_id)
+    let place = Placing::new(log, room, &persona, &before, model_id);
+    let landed = levels_of(room, &persona, &before, model_id)
         .and_then(|(levels, default)| place.land(&levels, default.as_deref()));
     {
         let gate = room.policy_update_lock();
@@ -109,6 +111,17 @@ pub(super) async fn set_model(
             None => json!({}),
         };
         patch["modelId"] = json!(model_id);
+        // Hotline Agent's speed tier goes with a model that lacks it, back
+        // to Standard, as the session would run it.
+        if persona.backend_id == HOTLINE_BACKEND_ID
+            && let Some(chosen) = persona.config_choices.get(FAST_CONFIG)
+            && !tier_of(chosen)
+                .is_some_and(|tier| room.models_tiers(model_id).iter().any(|one| one == tier))
+        {
+            let mut choices = living(log, persona_id)?.config_choices;
+            choices.remove(FAST_CONFIG);
+            patch["configChoices"] = json!(choices);
+        }
         update_persona(log, room, persona_id, &patch)?;
     }
     if let Some(level) = &landed {
@@ -156,6 +169,11 @@ async fn land_live_effort(
     if config.current_id.as_deref() == Some(level.as_str()) {
         return Ok(info);
     }
+    // An effort the agent takes as it starts is landed by starting it again.
+    if launch_effort::relaunches(&living(log, persona_id)?.backend_id, &config.id) {
+        room.reattach(persona_id).await?;
+        return Ok(offered_info(log, room, persona_id));
+    }
     room.set_config(persona_id, &config.id, &level).await
 }
 
@@ -201,7 +219,13 @@ struct Placing {
 }
 
 impl Placing {
-    fn new(log: &Log, persona: &Persona, before: &SessionInfo, model_id: &str) -> Self {
+    fn new(
+        log: &Log,
+        room: &Arc<dyn RoomHandle>,
+        persona: &Persona,
+        before: &SessionInfo,
+        model_id: &str,
+    ) -> Self {
         let key = effort::key(&persona.backend_id, model_id);
         let desk = room::settings(log)
             .get(effort::DESK_SETTING)
@@ -221,12 +245,13 @@ impl Placing {
                     .clone()
                     .or(persona.model_id.clone())
                     .unwrap_or_default();
+                let levels = hotline_levels(room, &model);
                 (
                     persona
                         .effort_id
                         .clone()
-                        .or_else(|| crate::models::default_effort(&model)),
-                    crate::models::efforts(&model),
+                        .or_else(|| crate::models::default_effort(&levels)),
+                    levels,
                 )
             }
             None => (persona.effort_id.clone(), Vec::new()),
@@ -252,25 +277,26 @@ impl Placing {
     }
 }
 
-/// A model's levels and default as the desk knows them before switching:
-/// Hotline Agent's from the catalogue, a harness's as its offer lists them.
-/// None when a harness has not said, which only a session on it can.
 /// Whether a session stands behind this state. A teammate that is not running
 /// reads as idle, or as stopped (with the reason, if its start failed).
 fn is_running(state: SessionState) -> bool {
     !matches!(state, SessionState::Idle | SessionState::Stopped)
 }
 
+/// A model's levels and default as the desk knows them before switching:
+/// Hotline Agent's as the desk offers them ([`hotline_levels`]), a harness's
+/// as its offer lists them. None when a harness has not said, which only a
+/// session on it can.
 fn levels_of(
+    room: &Arc<dyn RoomHandle>,
     persona: &Persona,
     before: &SessionInfo,
     model_id: &str,
 ) -> Option<(Vec<String>, Option<String>)> {
     if persona.backend_id == HOTLINE_BACKEND_ID {
-        return Some((
-            crate::models::efforts(model_id),
-            crate::models::default_effort(model_id),
-        ));
+        let levels = hotline_levels(room, model_id);
+        let default = crate::models::default_effort(&levels);
+        return Some((levels, default));
     }
     let model = before.models.iter().find(|model| model.id == model_id)?;
     let levels = model.efforts.as_ref()?;
@@ -278,6 +304,17 @@ fn levels_of(
         levels.iter().map(|level| level.id.clone()).collect(),
         model.default_effort.clone(),
     ))
+}
+
+/// A Hotline Agent model's effort levels as the desk offers them: its
+/// account's listing's, else the snapshot's, the same levels the idle
+/// picker and the running session show.
+fn hotline_levels(room: &Arc<dyn RoomHandle>, model_id: &str) -> Vec<String> {
+    room.models_efforts(model_id)
+        .choices
+        .into_iter()
+        .map(|choice| choice.id)
+        .collect()
 }
 
 /// An effort a switch landed on once the session said the model's levels:
@@ -326,18 +363,19 @@ fn remember_on_desk(log: &Log, key: &str, level: &str) -> Result<(), String> {
     update_settings(log, patch).map(|_| ())
 }
 
-/// How long a switch of agent waits for a busy teammate to finish its turn
-/// before it gives up and leaves the record to take effect on the next start.
-const SWITCH_PATIENCE: std::time::Duration = std::time::Duration::from_hours(6);
-
 /// Moves a teammate to another agent, with a model when one is named.
 ///
 /// The record is written at once, so a desk that restarts starts the
-/// teammate on the new agent. The new agent's saved session is withdrawn
+/// teammate on the new agent. The teammate is then brought up on it, and
+/// put back on the agent, model and effort it ran on when it does not start
+/// (`session/switch.rs`); a refusal before the write, or a start that fails,
+/// is said on the switcher's row through the teammate's session info. The new agent's saved session is withdrawn
 /// first: the teammate starts it fresh, seeded from the chapter like any
 /// new session, and never reopens one it left earlier (A→B→A). A turn in
-/// progress is not cut short: the live session restarts on the new agent
-/// once the teammate is idle, and the switch lands on its next turn.
+/// progress is not cut short: the switch waits for it and lands as it ends,
+/// and a line said meanwhile waits too and goes to the new agent. The
+/// person's Always for colleagues to hand it work goes: it was given for the
+/// agent it ran on.
 pub(super) async fn set_backend(
     log: &Log,
     room: &Arc<dyn RoomHandle>,
@@ -346,19 +384,27 @@ pub(super) async fn set_backend(
     model_id: Option<&str>,
 ) -> Result<SessionInfo, String> {
     let persona = living(log, persona_id)?;
-    match room
-        .backends()
-        .await
-        .into_iter()
-        .find(|backend| backend.id == backend_id)
-    {
-        None => return Err(format!("There is no agent {backend_id} on this desk.")),
+    // A refusal changes nothing, and the switcher's row for the agent says why.
+    let refused = |kind: &str, said: String| {
+        room.agent_switch_refused(persona_id, backend_id, kind, &said);
+        Err(said)
+    };
+    match room.backend(backend_id).await {
+        None => {
+            return refused(
+                "no_agent",
+                format!("There is no agent {backend_id} on this desk."),
+            );
+        }
         Some(backend) if backend.unavailable.is_some() => {
-            return Err(format!(
-                "{} is not ready: {}",
-                backend.name,
-                backend.unavailable.unwrap_or_default()
-            ));
+            return refused(
+                "not_ready",
+                format!(
+                    "{} is not ready: {}",
+                    backend.name,
+                    backend.unavailable.unwrap_or_default()
+                ),
+            );
         }
         Some(_) => {}
     }
@@ -378,10 +424,11 @@ pub(super) async fn set_backend(
             None => Ok(room.info(persona_id)),
         };
     }
-    {
+    let (taken, token) = {
         let gate = room.policy_update_lock();
         let _held = gate.lock().await;
         let mut moved = living(log, persona_id)?;
+        let previous = moved.clone();
         moved.backend_id = backend_id.to_string();
         // A model is the new agent's when named; otherwise the agent's own.
         // Its effort and settings are its own too: the old agent's ids mean
@@ -389,30 +436,46 @@ pub(super) async fn set_backend(
         moved.model_id = model_id.map(str::to_string);
         moved.effort_id = None;
         moved.config_choices.clear();
+        // Nor its mode: a teammate arrives on an agent in that agent's
+        // default, and Always approve needs a new press each time it does.
+        moved.mode_id = None;
         moved.updated_at = chrono::Utc::now().timestamp_millis();
+        // The person's Always to hand it work was given for the agent it ran
+        // on: on another one it is suspended and asks once, and back on that
+        // one it is in force again (`session/consent.rs`).
         room::append_persona(log, &moved)?;
         room::clear_checkpoint(log, persona_id, backend_id)?;
-    }
+        // The switch is on its way from here: the agent it ran on is kept to
+        // go back to, should the new one not start.
+        let token = room.agent_switch_begin(
+            persona_id,
+            &previous,
+            backend_id,
+            busy(room.info(persona_id).state),
+        );
+        // A harness runs as the person, who could read a protected key out
+        // of its computer, so the keys it was handed protected are held back
+        // from now on and its running computer is stopped with them.
+        (super::persona::computer_taken(&previous, &moved), token)
+    };
+    let stopped = match taken {
+        Some(taken) => {
+            room.computer_taken_away(persona_id, taken == crate::computer::Taken::Remove)
+                .await
+        }
+        None => Ok(()),
+    };
     if backend_id == HOTLINE_BACKEND_ID
         && let Some(model) = model_id
     {
         write_last_model(log, model)?;
     }
-    if busy(room.info(persona_id).state) {
-        let room = room.clone();
-        let persona_id = persona_id.to_string();
-        tokio::spawn(async move {
-            let started = std::time::Instant::now();
-            while busy(room.info(&persona_id).state) && started.elapsed() < SWITCH_PATIENCE {
-                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-            }
-            if let Err(error) = room.reattach(&persona_id).await {
-                eprintln!("{persona_id} did not restart on its new agent: {error}");
-            }
-        });
-    } else {
-        room.reattach(persona_id).await?;
-    }
+    // The teammate comes up on its new agent, or, when that does not start,
+    // goes back to the one it ran on (`session/switch.rs`). The answer does
+    // not wait for it: an agent can take a minute to start. One in the middle
+    // of a turn is left waiting for it, and the turn's end lands it.
+    room.agent_switch(persona_id, token).await?;
+    stopped?;
     Ok(offered_info(log, room, persona_id))
 }
 
@@ -435,6 +498,9 @@ pub(super) async fn set_config(
     if persona.backend_id != HOTLINE_BACKEND_ID {
         return set_harness_config(log, room, &persona, config_id, value).await;
     }
+    if config_id == FAST_CONFIG {
+        return set_speed(log, room, &persona, value).await;
+    }
     if config_id != "effort" {
         if is_running(room.info(persona_id).state) {
             return room.set_config(persona_id, config_id, value).await;
@@ -448,12 +514,10 @@ pub(super) async fn set_config(
         .or(persona.model_id.clone());
     if let Some(model_id) = &model_id
         && !value.is_empty()
+        && !hotline_levels(room, model_id).iter().any(|id| id == value)
     {
-        let listed = crate::models::efforts(model_id);
-        if !listed.iter().any(|id| id == value) {
-            let label = crate::models::label_of(model_id).unwrap_or(model_id.clone());
-            return Err(format!("{value} is not an effort {label} offers."));
-        }
+        let label = crate::models::label_of(model_id).unwrap_or(model_id.clone());
+        return Err(format!("{value} is not an effort {label} offers."));
     }
 
     // A level chosen is remembered for the model, on the teammate and the
@@ -481,6 +545,54 @@ pub(super) async fn set_config(
     Ok(room.info(persona_id))
 }
 
+/// Hotline Agent's speed, kept on the teammate under [`FAST_CONFIG`] by the
+/// row's id (`on` for Fast, `ultrafast`; `true` is kept as `on`) so its
+/// next session asks for it: Standard (`off`, `false` or nothing) is kept as
+/// no choice at all. A speed the model's listing does not give it is
+/// refused. With a session up it is set on the session too, and the answer
+/// is the session's.
+async fn set_speed(
+    log: &Log,
+    room: &Arc<dyn RoomHandle>,
+    persona: &Persona,
+    value: &str,
+) -> Result<SessionInfo, String> {
+    let standard = is_standard(value);
+    let model_id = room
+        .info(&persona.id)
+        .current_model_id
+        .filter(|model| !model.is_empty())
+        .or(persona.model_id.clone());
+    let tier = tier_of(value);
+    let offered = match (&model_id, tier) {
+        (Some(model_id), Some(tier)) => room.models_tiers(model_id).iter().any(|one| one == tier),
+        (None, Some(_)) => true,
+        (_, None) => false,
+    };
+    if !standard && !offered {
+        let label = model_id
+            .as_deref()
+            .and_then(crate::models::label_of)
+            .or(model_id.clone())
+            .unwrap_or_else(|| "This model".to_string());
+        return Err(format!("{value} is not a speed {label} offers."));
+    }
+    {
+        let gate = room.policy_update_lock();
+        let _held = gate.lock().await;
+        let mut choices = living(log, &persona.id)?.config_choices;
+        match tier.and_then(choice_of).filter(|_| !standard) {
+            Some(chosen) => choices.insert(FAST_CONFIG.to_string(), chosen.to_string()),
+            None => choices.remove(FAST_CONFIG),
+        };
+        update_persona(log, room, &persona.id, &json!({ "configChoices": choices }))?;
+    }
+    if is_running(room.info(&persona.id).state) {
+        return room.set_config(&persona.id, FAST_CONFIG, value).await;
+    }
+    Ok(room.info(&persona.id))
+}
+
 /// A harness teammate's setting, kept on the teammate so its next session
 /// opens on it: an effort picker as its effort, any other by the harness's
 /// own id. A value the agent does not offer, live or as it last offered, is
@@ -497,6 +609,12 @@ async fn set_harness_config(
     let live = room.info(&persona.id);
     let offered = super::super::roster::offered(room, persona, live.clone());
     let config = offered.configs.iter().find(|config| config.id == config_id);
+    // An effort Muse takes as it starts (`driver/acp/efforts.rs`) is one only
+    // where it is offered: a Muse that lists its own has none.
+    let launched = launch_effort::relaunches(&persona.backend_id, config_id);
+    if launched && config.is_none() {
+        return Err("This agent does not offer that setting.".to_string());
+    }
     if let Some(config) = config
         && !value.is_empty()
         && !config.options.iter().any(|option| option.id == value)
@@ -539,6 +657,22 @@ async fn set_harness_config(
     }
     if let Some(key) = &key {
         remember_on_desk(log, key, value)?;
+    }
+    // A live teammate changing its launch effort starts its session again,
+    // at the effort now kept, as a move into or out of Cursor's Run
+    // Everything does (`persona::set_mode`).
+    if running && launched {
+        let now = config.and_then(|config| config.current_id.as_deref());
+        if now
+            != Some(if value.is_empty() {
+                launch_effort::AUTO
+            } else {
+                value
+            })
+        {
+            room.reattach(&persona.id).await?;
+        }
+        return Ok(offered_info(log, room, &persona.id));
     }
     if running {
         let info = room.set_config(&persona.id, config_id, value).await?;
@@ -658,6 +792,8 @@ mod welcome_tests {
             unavailable: unavailable.map(str::to_string),
             models: None,
             sign_in: None,
+            checking: None,
+            link: None,
         }
     }
 

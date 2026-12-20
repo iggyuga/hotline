@@ -1,11 +1,16 @@
 mod call_threads {
+    mod call_layer;
     mod cards;
     mod closing;
     mod files;
+    mod fresh_words;
+    mod helpers;
     mod live_work;
+    mod local_front;
     mod new_teammate;
     mod person_name;
     mod reader;
+    mod speculation;
     mod turn_by_turn_feedback;
 }
 use crate::common::{Client, acp_fixture};
@@ -145,6 +150,8 @@ struct Desk {
     root: TempDir,
     requests: Arc<std::sync::Mutex<Vec<Value>>>,
     spoken: Arc<std::sync::atomic::AtomicUsize>,
+    /// The subscription to the tape of the teammate made last.
+    tape: i64,
 }
 
 async fn open() -> Desk {
@@ -152,6 +159,15 @@ async fn open() -> Desk {
 }
 
 async fn open_with_front(realtime: Option<Arc<dyn hotline_voice::realtime::Realtime>>) -> Desk {
+    open_with(realtime, None).await
+}
+
+/// A desk as [`open`] makes it, hearing and speaking with `speech` when
+/// given instead of the fake that hears "Harbour plan".
+async fn open_with(
+    realtime: Option<Arc<dyn hotline_voice::realtime::Realtime>>,
+    speech: Option<hotline_voice::speech::SpeechSet>,
+) -> Desk {
     let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = requests.clone();
     let app = axum::Router::new().route(
@@ -166,6 +182,8 @@ async fn open_with_front(realtime: Option<Arc<dyn hotline_voice::realtime::Realt
                         if request.to_string().contains("REFUSE_REPLY_SUMMARY") { json!({"note":"too long ".repeat(200)}) } else { json!({"note":"Eddystone lighthouse history: the account covers the successive towers and how each design improved resistance to the sea."}) }
                     } else if request.to_string().contains("qa.sonnet.txt") {
                         json!({"title":"Sonnet", "note":"The work summary was cut off, so check the file for the full text."})
+                    } else if request.to_string().contains("PENDING_INVOICE") {
+                        json!({"title":"Harbour plan", "note":"Harbour plan: agreed on the beacon repair. George approved the pending invoice."})
                     } else {
                         json!({"title":"Harbour plan", "note":"Harbour plan: agreed on the beacon repair."})
                     }.to_string();
@@ -190,16 +208,17 @@ async fn open_with_front(realtime: Option<Arc<dyn hotline_voice::realtime::Realt
     let workspace = root.path().join("workspace");
     std::fs::create_dir_all(&workspace).unwrap();
     let spoken = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let speech = Arc::new(FakeSpeech(spoken.clone()));
+    let fake = Arc::new(FakeSpeech(spoken.clone()));
+    let speech = speech.unwrap_or(hotline_voice::speech::SpeechSet {
+        stt: fake.clone(),
+        tts: fake,
+        fallback_tts: None,
+    });
     let desk = hotline_core::desk::Desk::open_with_voice_services(
         root.path(),
         crate::common::store(),
         Some(hotline_core::voice::Services {
-            speech: hotline_voice::speech::SpeechSet {
-                stt: speech.clone(),
-                tts: speech,
-                fallback_tts: None,
-            },
+            speech,
             dispatcher: None,
             realtime,
         }),
@@ -231,6 +250,7 @@ async fn open_with_front(realtime: Option<Arc<dyn hotline_voice::realtime::Realt
         root,
         requests,
         spoken,
+        tape: 0,
     }
 }
 
@@ -256,6 +276,7 @@ impl Desk {
             .await;
         assert_eq!(started["ok"], true, "{started}");
         let tape = self.client.subscribe(json!({"tape": id})).await;
+        self.tape = tape;
         (id, tape)
     }
 
@@ -1084,54 +1105,63 @@ async fn hanging_up_catches_a_typed_turn_already_running_when_voice_attached() {
 }
 
 /// Interrupting: the cut survives on the thread and reaches both drivers,
-/// while the caller’s saved words remain their own.
+/// while the caller’s saved words remain their own. A client that reports
+/// where its playback stood has the turn told what was heard; one that
+/// reports nothing, where it stopped is unknown.
 /// Scenario: Interrupting; Give me the rundown, I have time.
 #[tokio::test]
 async fn interrupted_speech_is_kept_and_the_next_turn_hears_the_cut() {
+    let reports = [
+        (json!({"callId": null}), "Where playback stopped is unknown"),
+        (
+            json!({"callId": null, "played": {}}),
+            "Not heard: \"Harbour plan.\"\nNone of it had begun to play",
+        ),
+    ];
     for driver in [Driver::HotlineAgent, Driver::Acp] {
-        let mut desk = open().await;
-        let (ada, _) = desk.teammate("Ada", driver, false).await;
-        let (call, thread, sub) = desk.call_on(&ada, None).await;
-        desk.say(
-            &call,
-            1,
-            "Explain the harbour.\nREPLY_JSON \"Harbour plan.\"",
-        )
-        .await;
-        desk.reply(sub).await;
-        desk.finished(sub).await;
-        let result = desk
-            .client
-            .call("voice.interrupt", json!({"callId":call}))
+        for (mut interrupt, told) in reports.clone() {
+            let mut desk = open().await;
+            let (ada, _) = desk.teammate("Ada", driver, false).await;
+            let (call, thread, sub) = desk.call_on(&ada, None).await;
+            desk.say(
+                &call,
+                1,
+                "Explain the harbour.\nREPLY_JSON \"Harbour plan.\"",
+            )
             .await;
-        assert_eq!(result["ok"], true, "{result}");
-        let cut = desk.event(sub, |event| event["interrupted"] == true).await;
-        assert!(
-            cut["text"].as_str().unwrap().contains("Harbour plan"),
-            "{cut}"
-        );
-        desk.say(&call, 2, "Actually, focus on the beacon. ECHO_HISTORY")
-            .await;
-        desk.finished(sub).await;
-        // Echoed history can contain voice tags and becomes several agent
-        // events. Inspect the whole new turn, not only its first bubble.
-        let replies = desk
-            .stream(&thread)
-            .into_iter()
-            .skip_while(|event| event["id"] != cut["id"])
-            .filter(|event| event["kind"] == "agent")
-            .filter_map(|event| event["text"].as_str().map(str::to_string))
-            .collect::<Vec<_>>()
-            .join("\n");
-        assert!(
-            replies.contains("Actually, focus on the beacon. ECHO_HISTORY"),
-            "{replies}"
-        );
-        assert!(replies.contains("do not resume"), "{replies}");
-        assert!(desk.stream(&thread).iter().any(|event| {
-            event["kind"] == "user"
-                && event["text"] == "Actually, focus on the beacon. ECHO_HISTORY"
-        }));
-        desk.hang_up(&call, sub).await;
+            desk.reply(sub).await;
+            desk.finished(sub).await;
+            interrupt["callId"] = json!(call);
+            let result = desk.client.call("voice.interrupt", interrupt).await;
+            assert_eq!(result["ok"], true, "{result}");
+            let cut = desk.event(sub, |event| event["interrupted"] == true).await;
+            assert!(
+                cut["text"].as_str().unwrap().contains("Harbour plan"),
+                "{cut}"
+            );
+            desk.say(&call, 2, "Actually, focus on the beacon. ECHO_HISTORY")
+                .await;
+            desk.finished(sub).await;
+            // Echoed history can contain voice tags and becomes several agent
+            // events. Inspect the whole new turn, not only its first bubble.
+            let replies = desk
+                .stream(&thread)
+                .into_iter()
+                .skip_while(|event| event["id"] != cut["id"])
+                .filter(|event| event["kind"] == "agent")
+                .filter_map(|event| event["text"].as_str().map(str::to_string))
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(
+                replies.contains("Actually, focus on the beacon. ECHO_HISTORY"),
+                "{replies}"
+            );
+            assert!(replies.contains(told), "{replies}");
+            assert!(desk.stream(&thread).iter().any(|event| {
+                event["kind"] == "user"
+                    && event["text"] == "Actually, focus on the beacon. ECHO_HISTORY"
+            }));
+            desk.hang_up(&call, sub).await;
+        }
     }
 }
