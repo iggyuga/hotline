@@ -1142,7 +1142,10 @@ pub(super) fn initialize_request() -> InitializeRequest {
             // An agent that does not know it reports one as a tool call.
             .session(
                 acp::ClientSessionCapabilities::new()
-                    .compaction(acp::CompactionCapabilities::new()),
+                    .compaction(acp::CompactionCapabilities::new())
+                    // Fork: the agent's guess at the next prompt, offered
+                    // in the message box (Claude Code's prompt suggestions).
+                    .prompt_suggestions(acp::PromptSuggestionsCapabilities::new()),
             )
             .meta(client_meta()),
     )

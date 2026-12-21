@@ -265,6 +265,8 @@ impl Room {
         info.current_mode_id = reported.current_mode_id;
         info.mode_label = reported.mode_label;
         info.configs = reported.configs;
+        info.slash_commands = reported.slash_commands;
+        info.prompt_suggestion = reported.prompt_suggestion;
         info.capabilities = reported.capabilities;
         // The account's reading, kept by the room across teammates and
         // restarts, with whatever the agent reported as it started.

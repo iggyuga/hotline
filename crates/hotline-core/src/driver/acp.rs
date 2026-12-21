@@ -32,6 +32,7 @@ mod auth;
 pub(crate) mod briefing;
 pub(crate) mod catalog;
 pub(crate) mod codex_path;
+mod commands;
 mod compaction;
 pub mod efforts;
 pub mod grok_build;

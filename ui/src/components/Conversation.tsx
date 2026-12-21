@@ -353,6 +353,8 @@ export function Conversation({
 				<StatusRow status={status} personaId={persona.id} />
 				<Composer
 					{...(above !== null && (status === undefined || status.open) ? { above, aboveInside: status !== undefined } : {})}
+					commands={session.slashCommands}
+					suggestion={session.promptSuggestion}
 					onDraftChange={setDraftHasContent}
 					personaId={personaId}
 					name={persona.name}

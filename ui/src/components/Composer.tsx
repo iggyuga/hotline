@@ -1,6 +1,7 @@
 import { type PointerEvent as ButtonPointerEvent, type ReactNode, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
-import type { Attachment, SessionState } from "../generated/contract";
+import type { Attachment, SessionState, SlashCommand } from "../generated/contract";
+import { SlashMenu, argumentHint, matchCommands, slashQuery } from "./SlashMenu";
 import type { Refill } from "./Conversation";
 import { VoiceMeter } from "./VoiceMeter";
 import { ArrowUpIcon, CloseIcon, HangUpIcon, MicIcon, PlusIcon, StopIcon, StopKeyIcon, VoiceIcon } from "../icons";
@@ -54,6 +55,8 @@ export function isDown(state: SessionState): boolean {
  * row above it (StatusPill.tsx), and the pill keeps its one row while the
  * teammate works.
  */
+const NO_COMMANDS: SlashCommand[] = [];
+
 export function Composer({
 	personaId,
 	name,
@@ -71,6 +74,8 @@ export function Composer({
 	aboveInside = false,
 	focused = false,
 	embedded = false,
+	commands = NO_COMMANDS,
+	suggestion,
 }: {
 	personaId: string;
 	name: string;
@@ -103,6 +108,10 @@ export function Composer({
 	 * on the window is meant for.
 	 */
 	embedded?: boolean;
+	/** Fork: the teammate's slash commands, offered when the field starts with "/". */
+	commands?: SlashCommand[];
+	/** Fork: the teammate's guess at the next prompt, offered while the field is empty. */
+	suggestion?: string | undefined;
 }) {
 	// Each conversation's draft is its own: switching teammates or threads
 	// puts this one away and takes that one's out, rather than carrying the
@@ -316,16 +325,33 @@ export function Composer({
 		return () => window.removeEventListener("keydown", onKey, true);
 	}, [attachments.length, dictating]);
 
-	const submit = () => {
+	const submit = (words: string = text) => {
 		countdown.cancel();
-		const trimmed = text.trim();
+		const trimmed = words.trim();
 		if (!trimmed && attachments.length === 0) return;
 		setText("");
+		setSpent(suggestion ?? null);
 		const sending = attachments;
 		setAttachments([]);
 		onSend(trimmed, sending);
 	};
 	submitNow.current = submit;
+
+	// Fork: the slash menu while a command name is typed, the hint for what
+	// follows a picked one, and the predicted prompt while the field is empty.
+	const [chosen, setChosen] = useState(0);
+	const [menuClosedAt, setMenuClosedAt] = useState<string | null>(null);
+	const [spent, setSpent] = useState<string | null>(null);
+	const query = slashQuery(text);
+	const matches = query !== null && menuClosedAt !== text ? matchCommands(commands, query) : [];
+	const chosenIndex = Math.min(chosen, Math.max(matches.length - 1, 0));
+	const hint = argumentHint(text, commands);
+	const offered = suggestion !== undefined && suggestion !== spent && text === "" && attachments.length === 0 && !working ? suggestion : null;
+	const pick = (command: SlashCommand) => {
+		setText(`/${command.name} `);
+		setChosen(0);
+		area.current?.focus();
+	};
 
 	// A refused send hands its words back. Keyed by the moment they were sent,
 	// so the same words can come back twice and still fill the field.
@@ -366,6 +392,7 @@ export function Composer({
 		<div className="relative shrink-0 px-6 pb-4">
 			<div ref={shell} className="relative mx-auto w-full max-w-[43rem]">
 				{!aboveInside && above}
+				<SlashMenu matches={matches} chosen={chosenIndex} onPick={pick} onHover={setChosen} />
 				<div className="composer" data-rows={aboveInside || undefined}>
 					{aboveInside && above}
 					<button type="button" className="composer-key composer-attach" title="Attach a file" aria-label="Attach a file" onClick={() => void attach()}>
@@ -415,10 +442,12 @@ export function Composer({
 							rows={1}
 							value={text}
 							aria-label={`Message ${name}`}
-							placeholder={heard.phase === "listening" ? "Listening…" : heard.phase === "starting" ? "Getting ready to listen…" : "Message"}
+							placeholder={heard.phase === "listening" ? "Listening…" : heard.phase === "starting" ? "Getting ready to listen…" : (offered ?? "Message")}
+							title={offered !== null ? "Tab to use the suggestion" : undefined}
 							readOnly={heard.phase === "listening" || heard.phase === "finishing"}
 							onChange={(event) => {
 								setText(event.target.value);
+								setChosen(0);
 								noteTyping(personaId, event.target.selectionStart / 40);
 								dictation.clearError();
 								countdown.cancel();
@@ -438,6 +467,34 @@ export function Composer({
 								}
 							}}
 							onKeyDown={(event) => {
+								// Fork: the slash menu takes the arrows, Tab, Enter and Escape while open.
+								if (matches.length > 0 && !event.nativeEvent.isComposing) {
+									if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+										event.preventDefault();
+										const step = event.key === "ArrowDown" ? 1 : -1;
+										setChosen((chosenIndex + step + matches.length) % matches.length);
+										return;
+									}
+									const command = matches[chosenIndex];
+									if (command !== undefined && (event.key === "Tab" || (event.key === "Enter" && !event.shiftKey))) {
+										event.preventDefault();
+										// Enter runs a command that takes nothing; anything else is filled in to finish.
+										if (event.key === "Enter" && command.hint === undefined) submit(`/${command.name}`);
+										else pick(command);
+										return;
+									}
+									if (event.key === "Escape") {
+										event.preventDefault();
+										setMenuClosedAt(text);
+										return;
+									}
+								}
+								// Fork: Tab (or →) takes the predicted prompt into the empty field.
+								if (offered !== null && ((event.key === "Tab" && !event.shiftKey) || event.key === "ArrowRight")) {
+									event.preventDefault();
+									setText(offered);
+									return;
+								}
 								// While dictating, Enter stops, as a tap would.
 								if (dictating && event.key === "Enter") {
 									event.preventDefault();
@@ -464,6 +521,7 @@ export function Composer({
 								}
 							}}
 						/>
+						{hint !== null && <p className="slash-hint">{hint}</p>}
 						{pasteFailed !== null && <p className="pt-1 text-xs text-danger">{pasteFailed}</p>}
 						{heard.error !== null && (
 							<p className="flex items-center gap-2 pt-1 text-xs text-danger">
@@ -544,7 +602,7 @@ export function Composer({
 								aria-label="Send"
 								data-shown="true"
 								disabled={!hasContent}
-								onClick={submit}
+								onClick={() => submit()}
 							>
 								<ArrowUpIcon />
 							</button>

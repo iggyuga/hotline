@@ -54,6 +54,7 @@ fn idle(persona_id: &str) -> SessionInfo {
         mode_label: None,
         configs: Vec::new(),
         slash_commands: Vec::new(),
+        prompt_suggestion: None,
         capabilities: SessionCapabilities {
             active_input: false,
             load_session: false,

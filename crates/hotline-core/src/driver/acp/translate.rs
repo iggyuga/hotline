@@ -6,6 +6,10 @@ use super::*;
 
 /// One `session/update`: a subagent's, or the conversation's own.
 pub(super) async fn receive(live: &Arc<Live>, notification: RawSessionUpdate) {
+    // Fork: commands and predicted prompts, read before the replay skip.
+    if super::commands::heard(live, &notification) {
+        return;
+    }
     if live.replaying.load(Ordering::SeqCst) {
         return;
     }
@@ -77,6 +81,11 @@ pub(super) async fn receive(live: &Arc<Live>, notification: RawSessionUpdate) {
 }
 
 /// Whose session an update comes from.
+/// Fork: whether an update comes from the conversation's own session.
+pub(super) fn sender_is_own(live: &Live, session_id: &str) -> bool {
+    matches!(Sender::of(live, session_id), Sender::Own)
+}
+
 enum Sender {
     /// The conversation's own session, or one not yet named (an update the
     /// agent sends before its `session/new` answer).

@@ -21,6 +21,16 @@ not George.
   `Look` and `LookStyle` types in the contract. The Persona record carries the
   look. `docs/wire.md` has the `look.*` rows and `docs/design.md` has the
   "Teammate looks" section. A merge must keep all of these.
+- **Slash commands and prompt suggestions.** The ACP client advertises
+  `session.promptSuggestions` (the crate's `unstable_prompt_suggestions`
+  feature in `crates/hotline-core/Cargo.toml`), and
+  `crates/hotline-core/src/driver/acp/commands.rs` keeps the agent's
+  `available_commands_update` and `prompt_suggestions_update` on the
+  session (`slashCommands`, and the fork's `promptSuggestion` on
+  `SessionInfo` and `DriverInfo`). The message box offers them through
+  `ui/src/components/SlashMenu.tsx`: `/` opens the commands, an empty field
+  shows the predicted prompt, and Tab takes it. A merge must keep the
+  `commands::heard` call at the top of `translate::receive`.
 - **Updates come from the fork.** `crates/hotline-app/tauri.conf.json` points
   the updater at `iggyuga/hotline` releases, so an upstream release never
   installs over this build. The updater test in

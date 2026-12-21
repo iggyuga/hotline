@@ -203,6 +203,9 @@ impl Room {
             info.current_mode_id.clone_from(&reported.current_mode_id);
             info.mode_label.clone_from(&reported.mode_label);
             info.configs.clone_from(&reported.configs);
+            info.slash_commands.clone_from(&reported.slash_commands);
+            info.prompt_suggestion
+                .clone_from(&reported.prompt_suggestion);
             if let Some(plan) = self.plan_of(&session.backend_id) {
                 info.plan_usage = Some(plan);
             }

@@ -67,6 +67,10 @@ pub struct DriverInfo {
     /// windows of its latest report, as of then. The room merges each into
     /// the account's whole reading (`session/plan.rs`).
     pub plan_usage: Option<crate::contract::PlanUsage>,
+    /// Fork: the conversation's slash commands, as the agent announced them.
+    pub slash_commands: Vec<crate::contract::SlashCommand>,
+    /// Fork: the agent's guess at the next prompt, while it stands.
+    pub prompt_suggestion: Option<String>,
 }
 
 /// Whether the agent is speaking or thinking. The same distinction names a

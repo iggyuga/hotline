@@ -42,6 +42,11 @@ pub struct SessionInfo {
     /// Claude effort).
     pub configs: Vec<SessionConfig>,
     pub slash_commands: Vec<SlashCommand>,
+    /// The next prompt the agent predicts the person will send, offered in
+    /// the message box while it is empty (fork-only). Cleared when work
+    /// starts or the agent withdraws it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_suggestion: Option<String>,
     pub capabilities: SessionCapabilities,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
