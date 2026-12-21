@@ -28,6 +28,13 @@ not George.
   The Beta track's manifest (`BETA_MANIFEST`) still points at upstream:
   switching to Beta would install upstream builds over the fork, so stay on
   Stable.
+- **No title bar toolbar on macOS.** Upstream's `lights.rs` gives each desk
+  window an empty toolbar and swaps NSToolbarView's `hitTest:` so clicks
+  pass through it. On macOS 26 a click at the strip's right end (the menu
+  key) went through the whole window to the desktop behind it and crashed
+  AppKit's title bar hit test. The fork drops the `lights::inset` call in
+  `crates/hotline-app/src/lib.rs` and allows the dead code on `mod lights`.
+  A merge must keep that call out until upstream fixes it.
 
 ## Bringing in an upstream release
 
